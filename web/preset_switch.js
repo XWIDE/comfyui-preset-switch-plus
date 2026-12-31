@@ -8,7 +8,7 @@ import { app } from "../../../scripts/app.js";
  * Phase 3: 子模式（0 / 0.1 / 0.2）、缺失节点红点提示、界面清爽模式
  */
 
-const EXTENSION_NAME = "comfyui.preset_switch_plus";
+const EXTENSION_NAME = "comfyui.preset_switch_ultra";
 const TARGET_NODE_NAME = "PresetSwitch";
 const STORE_KEY = "comfyui_workflow_state_presets_plus";
 /*
@@ -22,7 +22,8 @@ const STORE_VERSION = 4;
  * 面板和设置界面会显示它，方便一眼确认浏览器里跑的是哪一版（前端是 no-store，
  * 刷新即最新；但确认一下总没错）。
  */
-const PLUGIN_VERSION = "0.12.66";
+const PLUGIN_VERSION = "0.16.7";
+const RELEASE_DATE = "2026-12-31"; // 发布时期：可见标题与关于框展示
 const MODE_BYPASS = 4;
 const MODE_ENABLE = Number.isFinite(globalThis?.LiteGraph?.ALWAYS)
   ? globalThis.LiteGraph.ALWAYS
@@ -226,10 +227,14 @@ function installSettingsStyle() {
  *    必须复制成 .mjs 再跑 node --check，对 .js 直接 check 是按 CommonJS
  *    解析的，不报这个错。）
  * ------------------------------------------------------------------ */
+/* 层级读数（2026-12-31 实测）：预设面板 .wpd-panel = 2001，toast = 100000，
+   宿主弹层最高 2001。旧值 1400 排在面板下面 ⇒ 打开设置时那块面板压在窗口上、
+   挡住下半截（用户报的「设置置顶」）。现在取 5000：压过面板，仍在 toast 之下，
+   所以提示条照样浮在最上面。 */
 .wps-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1400;
+  z-index: 5000;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -341,6 +346,35 @@ function installSettingsStyle() {
   color: #eee;
   font-family: inherit;
   font-size: 13px;
+}
+/* Ultra 需求2：分段分类切换器（全部 / 聚焦锁定 / 已排除） */
+.wps-ex-cats {
+  display: inline-flex;
+  flex: none;
+  border: 1px solid #555;
+  border-radius: 6px;
+  overflow: hidden;
+}
+.wps-ex-cat {
+  padding: 5px 12px;
+  border: 0;
+  border-right: 1px solid #4a4a4a;
+  background: #2f2f2f;
+  color: #b9bec6;
+  cursor: pointer;
+  font-size: 13px;
+  font-family: inherit;
+}
+.wps-ex-cat:last-child {
+  border-right: 0;
+}
+.wps-ex-cat:hover {
+  background: #3d3d3d;
+}
+.wps-ex-cat[data-active="1"] {
+  background: #4a6fa5;
+  color: #fff;
+  font-weight: 600;
 }
 .wps-ex-only {
   flex: none;
@@ -577,7 +611,142 @@ function canvasScale() {
 function overlayScale() {
   const anchor = panelAnchor();
   const raw = anchor ? anchor.pxPerUnit : canvasScale();
-  return clampNumber(raw, config.scaleMin, config.scaleMax, 1);
+  // Ultra 需求5：默认开启时下限抬到 1 —— 画布拉多远面板都保持正常大小，
+  // 只有用户显式关掉才回落到 scaleMin 的老行为（跟随画布一起缩小）。
+  const lo = config.panelFixedOnZoomOut ? Math.max(1, config.scaleMin) : config.scaleMin;
+  return clampNumber(raw, lo, config.scaleMax, 1);
+}
+
+/*
+ * Ultra 需求5「画布拉远时面板保持大小」的真实执行体（v0.14.1）。
+ *
+ * 上一版为什么没生效（可复现）：panelFixedOnZoomOut 全文只被 overlayScale()
+ * 读过，而 overlayScale() 只喂给按钮浮层的反向补偿（L684 附近）；面板主体是
+ * ComfyUI 在 canvas 上自绘的，屏幕像素尺寸 = node.size × ds.scale，DOM 层
+ * 碰不到它 ⇒ 勾选值存了、持久化了，但没有任何代码改变主体的绘制尺寸。
+ *
+ * 唯一真生效路径：把节点尺寸按 1/scale 反向放大 ——
+ *   屏幕尺寸 = (base / scale) × scale = base（恒定，字号同理恒定）。
+ * 基准尺寸记在 node.__wpsBaseSize（运行时属性，不进序列化），每次重排先更新
+ * 基准、再套系数，避免"放大后的尺寸被当成新基准"造成累积漂移。
+ */
+const ZOOM_FIX_MAX_FACTOR = 40; // scale=0.025 以内不再继续放大，防极端值把图撑爆
+
+/** 当前该套的反向系数：未勾选或拉近（scale≥1）时恒为 1。 */
+function zoomFixFactor() {
+  if (!config.panelFixedOnZoomOut) return 1;
+  const s = canvasScale();
+  if (!(s > 0) || s >= 1) return 1; // 只处理"拉远"；拉近仍跟随画布
+  return Math.min(1 / s, ZOOM_FIX_MAX_FACTOR);
+}
+
+/**
+ * 面板**内容**该放的系数（Ultra 需求2，2026-12-30）。
+ *
+ * 与 zoomFixFactor() 同源：外框按 f 放大只让"节点边框"在屏幕上恒定，
+ * 里面的行高字号还是设计像素 ⇒ 拉远后内容缩在上半部挤成一叠、下面大片空白。
+ * 所以绘制时把整块内容也乘同一个 f，屏幕像素才真正恒定。
+ *
+ * 修订（2026-12-30，判据随需求改）：槽高现在**要**跟绘制一致（含 f），
+ * 但外框不再整块 ×f —— 高度只加「面板被放大多占的那一截」，基准一律记 f=1 的纯设计高。
+ * panelWidgetHeight / zoomFixSize / rememberBaseSize 三处必须同时成立，
+ * 缺一个就退化成「缩放一次永久长一截」或 f²。
+ */
+function panelContentFactor() {
+  return zoomFixFactor();
+}
+
+/**
+ * 面板被内容放大**多占**的那一截高度：设计高 ×(f−1)。
+ *
+ * 用户原话（2026-12-30）：「按钮区盖住列表项」＋「设置下方大片空白」。
+ * 病根是同一条算式：预留槽只有设计高，而 drawPanel 按 scale(f,f) 画到 设计高×f
+ * ⇒ `_arrangeWidgets` 把第一排按钮放进放大内容中段（压住列表）；
+ * 反过来外框若整块 ×f，那 7 个按钮 + preset_index 实际只占设计高
+ * ⇒ 底部空出 (f−1)×非面板部分（那块空洞）。
+ * 所以高度这条链只允许「面板那一截」带 f，记账一律以 f=1 的纯设计高为基准。
+ */
+function panelExtraHeight(node, f) {
+  if (!node || node.__wpsPanelHidden) return 0;
+  // DOM 浮层模式：节点不再为面板长高一寸 ⇒ 补偿那一截恒为 0
+  if (domPanelActive(node)) return 0;
+  const design = panelHeightOf(node.__wpsPanelRows || []);
+  if (!Number.isFinite(design) || design <= 0) return 0;
+  return Math.max(0, design * ((Number(f) || 1) - 1));
+}
+
+/**
+ * 记下不含补偿的自然基准尺寸（高度先扣回面板多占那截，保住纯设计基准）。
+ * **返回**记下来的纯基准：调用方紧接着要用它去 `zoomFixSize`，
+ * 若把原始值（已含面板槽 ×f）再喂进去就会加两次（实测 344 而非 200）。
+ */
+function rememberBaseSize(node, size) {
+  if (!node || !Array.isArray(size)) return null;
+  const w = Math.round(Number(size[0]) || 0);
+  let h = Math.round(Number(size[1]) || 0);
+  if (!(w > 0) || !(h > 0)) return;
+  h -= Math.round(panelExtraHeight(node, panelContentFactor()));
+  if (!(h > 0)) return;
+  node.__wpsBaseSize = [w, h];
+  return node.__wpsBaseSize;
+}
+
+/** 自然尺寸 → 套上当前缩放补偿后的尺寸（宽度 ×f；高度只加面板那一截）。 */
+function zoomFixSize(node, base) {
+  const f = zoomFixFactor();
+  // DOM 浮层模式：宽度也不乘 f —— 面板挂在 body 上，节点只是锚点
+  const fw = domPanelActive(node) ? 1 : f;
+  const ff = domPanelActive(node) ? 1 : f;
+  const w = Math.round((Number(base?.[0]) || 0) * fw);
+  const h = Math.round((Number(base?.[1]) || 0) + panelExtraHeight(node, ff));
+  return [w, h];
+}
+
+/** 按当前缩放重设单个节点尺寸；真的改了才返回 true。 */
+function applyZoomCompensation(node) {
+  if (!node || typeof node.setSize !== "function") return false;
+  try {
+    if (!Array.isArray(node.__wpsBaseSize)) rememberBaseSize(node, node.size);
+    const base = node.__wpsBaseSize;
+    if (!Array.isArray(base)) return false;
+    const want = zoomFixSize(node, base);
+    const cur = Array.isArray(node.size) ? node.size : [];
+    if (
+      Math.abs((Number(cur[0]) || 0) - want[0]) <= 0.5 &&
+      Math.abs((Number(cur[1]) || 0) - want[1]) <= 0.5
+    ) return false;
+    node.setSize(want);
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+/** 全场套用：勾选切换、缩放变化时调用。返回改动的节点数。 */
+function applyZoomCompensationAll() {
+  let changed = 0;
+  try {
+    for (const n of allPresetNodes()) if (applyZoomCompensation(n)) changed += 1;
+  } catch (error) {}
+  if (changed) {
+    try { app.graph?.setDirtyCanvas(true, true); } catch (error) {}
+  }
+  return changed;
+}
+
+/* 缩放巡检：只在 ds.scale 真变了的那一拍重设尺寸，平时零开销。 */
+let zoomFixWatchScale = null;
+let zoomFixWatchTimer = 0;
+
+function ensureZoomFixWatch() {
+  if (zoomFixWatchTimer) return;
+  const id = globalThis.setInterval?.(() => {
+    const s = canvasScale();
+    if (zoomFixWatchScale === s) return;
+    zoomFixWatchScale = s;
+    applyZoomCompensationAll();
+  }, 250);
+  zoomFixWatchTimer = Number(id) || 0;
 }
 
 /**
@@ -872,7 +1041,13 @@ function watchNodeSize(node) {
 function relayoutNode(node) {
   if (!node || typeof node.computeSize !== "function") return;
   try {
-    const cur = Array.isArray(node.size) ? node.size : [300, 100];
+    /*
+     * Ultra 需求5：这里必须拿**基准尺寸**参与比较，不能拿 node.size ——
+     * 勾选后 node.size 是被 1/scale 放大过的，`Math.max(cur[1], size[1])`
+     * 会把放大值当成新的自然高度，缩放一次就永久长一截（累积漂移）。
+     */
+    const raw = Array.isArray(node.size) ? node.size : [300, 100];
+    const cur = Array.isArray(node.__wpsBaseSize) ? node.__wpsBaseSize : raw;
     const size = node.computeSize();
     if (!Array.isArray(size) || !(size[1] > 0)) return;
 
@@ -884,11 +1059,15 @@ function relayoutNode(node) {
     if (!before || before[0] !== next[0] || before[1] !== next[1]) {
       uiLogEvent("grow", `#${numericNodeId(node)} ${before ? before.join("x") : "?"} -> ${next.join("x")}`);
     }
-    node.setSize(next);
+    // 先记自然基准，再用**记下来的纯基准**套补偿：computeSize() 里那截面板槽
+    // 已经含 f，直接拿 next 去 zoomFixSize 会把同一截加两次。
+    const pure = rememberBaseSize(node, next) || next;
+    node.setSize(zoomFixSize(node, pure));  // 未勾选时系数=1，等于原行为
   } catch (error) {
     console.warn(`[${EXTENSION_NAME}] relayout failed`, error);
   }
   app.graph?.setDirtyCanvas(true, true);
+  ensureZoomFixWatch();
 }
 
 /**
@@ -910,8 +1089,22 @@ function fitNodeToContent(node) {
   if (node.resizing || node.flags?.pinned) return;
   if (!Array.isArray(node.size) || !(node.size[1] > 0)) return;
   if (typeof node.computeSize !== "function") return;
+  /*
+   * DOM 浮层模式：外框尺寸由 syncDomPanelPosition 按面板实测的屏幕盒写死，
+   * 这里一律不收窄。否则节点框塌成一条细杠、420px 的面板还留在原地，
+   * 就是用户看到的「外框和预设面板分开了、错位了」（2026-12-30 真因）。
+   */
+  if (domPanelActive(node)) return;
 
-  const curH = node.size[1];
+  /*
+   * Ultra 需求5第二片：比较必须用**自然基准**，不能用 `node.size`。
+   * 勾选「画布拉远时面板保持大小」后，`node.size` 是套过 1/scale 的膨胀值，
+   * 而 `computeSize()` 算的是自然高度 —— 直接相减会得到一个巨大的差，
+   * 于是这个函数每拍都把刚放大的尺寸当"底部空白"收回去，补偿当场被撤销
+   * （表现：勾上了、缩一下又变小，且和 relayoutNode 来回抖）。
+   */
+  const baseW = Array.isArray(node.__wpsBaseSize) ? node.__wpsBaseSize[0] : node.size[0];
+  const curH = Array.isArray(node.__wpsBaseSize) ? node.__wpsBaseSize[1] : node.size[1];
   let nextH = 0;
   try {
     const size = node.computeSize();
@@ -956,7 +1149,10 @@ function fitNodeToContent(node) {
   try {
     const prev = node.__wpsLastFit;
     uiLogEvent("shrink", `#${numericNodeId(node)} 收掉底部空白 ${Math.round(curH)} -> ${Math.round(nextH)}`);
-    node.setSize([node.size[0], nextH]);
+    // 同上：nextH 是按前端算法累出来的**实际**高度（面板槽已含 f），
+    // 必须先扣成纯基准再套补偿，否则那一截加两次＝底部又长出一块。
+    const pureFit = rememberBaseSize(node, [baseW, nextH]) || [baseW, nextH];
+    node.setSize(zoomFixSize(node, pureFit));
     node.__wpsLastFit = { from: Math.round(curH), to: Math.round(nextH), at: Date.now() };
     if (!prev || Date.now() - prev.at > 2000) {
       console.log(
@@ -1004,6 +1200,87 @@ const CONFIG_DEFAULTS = {
    * 空字符串 = 关闭。
    */
   jumpHotkey: "alt+z",
+  /*
+   * 第三个快捷键：切换聚焦模式（隐藏当前状态没用到的节点）。
+   * 用户要求「聚焦模式能设置快捷键，帮我加个默认绑定」。
+   * 默认 ctrl+f（2026-12-29 第三次改）：用户原话「默认 改为Ctrl + F」。
+   * 历史：最早 alt+g → 用户要求「把红点"全取消"Alt+F 改成 Alt+D，然后 Alt+F
+   * 改为聚焦模式」挪到 alt+f → 本次按原话改 ctrl+f。清红点仍在 alt+d。
+   * 监听器用 capture 抢先拦截并 preventDefault（见 installFocusHotkey），
+   * 所以浏览器自带的「查找」弹不出来，外部命令也抢不走。
+   * 空字符串 = 关闭。
+   */
+  focusHotkey: "ctrl+f",
+  /*
+   * 第四个快捷键：一键清除所有红点（缺失节点提示）。
+   * 用户原话同上：「红点"全取消"……改成 Alt+D」。命中调 forgetAllMissingNodes()，
+   * 和弹窗里「清除所有红点」按钮走同一套摘除逻辑。空字符串 = 关闭。
+   */
+  clearRedsHotkey: "alt+d",
+  /*
+   * 分页快捷键开关（Ultra 需求4，2026-12-30 用户点名「快捷键设置没有」）：
+   * Alt+1..9 跳页这组写死键的总闸。true = 装监听器；false = 完全不拦，
+   * Alt+数字留给别的插件。旧配置没有这个键 ⇒ normalizeConfig 补成 true。
+   */
+  pagerHotkeysEnabled: true,
+  /*
+   * 强制使用本插件快捷键（Ultra 需求4，2026-12-30 用户点名「强制键勾选没有」）：
+   * true = 命中我们的键时除了 preventDefault + stopPropagation，再加
+   * stopImmediatePropagation，把同一元素上别的插件注册的 keydown 监听器
+   * 一起掐掉（曾被外部『清红点』命令抢键的根治）。false = 只拦默认行为，
+   * 同键的其他监听器照收。输入框例外不受这条影响（isTypingTarget 照常放行）。
+   */
+  forceHotkeys: true,
+  /*
+   * 画布拉远时面板不跟着缩（Ultra 需求5，2026-12-30 用户点名「界面这样看不清，
+   * 拉远时保持这个大小」）：true = 缩放系数下限抬到 1，画布无论多小，面板都保持
+   * 正常大小（屏幕像素近似 1:1）；false = 老行为，跟随 scaleMin。
+   */
+  panelFixedOnZoomOut: true,
+  /*
+   * 面板改挂顶层 DOM 浮层（2026-12-30 用户点名「缩放时面板跳大跳小 / 底部按钮压住列表 /
+   * 按钮区下面大片无用空白」）。原话要求：①彻底放弃对动态高度面板做 scale(1/scale)
+   * 数值补偿 ②把整个面板移出画布缩放容器，挂到不随画布缩放的顶层浮层，尺寸用正常屏幕像素
+   * ③内部三段纵向 flex（顶固定 / 中列表 flex:1 自己滚 / 底按钮区普通文档流排在列表下方，
+   * 禁 absolute 覆盖、禁负 margin、禁写死居中悬浮）。
+   * true = 走这条新路；false = 回到画布自绘 + 缩放补偿的老路（保底回退口）。
+   */
+  panelDomOverlay: true,
+  /*
+   * 分页：面板每页显示多少个"根模式"（子模式跟着父项走，不单独占额）。
+   * 0 = 关闭分页，列表再长也一屏画完（回到老行为）。
+   * Alt+1..9 直接跳页，页码行也有 ◀ ▶ 按钮。
+   */
+  /*
+   * 默认改成 0（不分页）——2026-12-30 用户报「红点还没给改回来」，
+   * 对照开源仓最后一版无分页的 v0.12.66：那一版全文没有 pageRoots/pager/__wpsPage，
+   * 所有预设一次列全，每条行尾的黄点都在屏上。加了分页之后，面板又自动翻到
+   * 当前生效预设所在页（buildPanelModel :6812），其余预设连同红点被折走 ⇒
+   * 看起来就像"红点改没了"。要分页在设置页自己填（>0 即开）。
+   */
+  /*
+   * v0.14.1（需求4「真生效」）：分页默认开 = 每页 8 条。
+   * 旧值 0 = 关闭分页，而 installPagerHotkeys() 又拿 pageRoots 当总闸，
+   * 结果 Alt+1..9 / 分页菜单 / 设置页勾选「装了但永不触发」——
+   * 这就是上一轮「感觉什么都没改」的机制。用户在设置页填 0 仍是关闭。
+   */
+  /*
+   * v0.14.2 需求4（判据随需求改，第 2 次）：默认改成每页 10 条。
+   * 用户原话「每页数量默认 = 10」。0 仍表示不分页；范围在 loadConfig 里钳到 0~100。
+   */
+  pageRoots: 10,
+  /*
+   * 红点（待记录）是否把**新建的、还没被这份预设记录的节点**算成改动。
+   * v0.14.2 需求1，用户原话「红点是记录所有的改动，方便回去之前的参数」
+   * 「新建节点 -> 立即出现红点」⇒ 默认开。设 false 回到旧行为（只比已记录节点）。
+   *
+   * v0.14.3 默认改回 false（用户指令「去我的开源网站看一下，之前的这个状态记录是什么
+   * 样子的，先恢复回来」）。实测证据：这份工作流图上有 ~246 个节点，单条预设只记
+   * 120~181 个 ⇒ 这条分支对每条预设恒为真，满屏橙点、状态毫无区分度，正是报的病。
+   * 发布版 v0.12.66 的 computePresetState 明确写着「故意不把后来又加了新节点算成改动」,
+   * 现在按它恢复；想要这条行为在设置里把 redOnNewNodes 打开即可（键名不变、老数据不动）。
+   */
+  redOnNewNodes: false,
   scaleMin: 0.8,          // 浮层缩放下限（画布缩小到很小时）
   scaleMax: 1.4,          // 浮层缩放上限（画布放大到很大时，防止按钮挡住面板）
   brand: "X-WIDE",        // 作者署名
@@ -1017,8 +1294,19 @@ const CONFIG_DEFAULTS = {
    * 默认关闭；开启入口见 Console 的 __wpsPark.on()（面板开关下一轮再加）。
    */
   parkUntracked: false,
-      parkBypass: false,
-      compressPool: false,
+       parkBypass: false,
+       compressPool: false,
+  /*
+   * 聚焦模式·硬摘（Ultra 需求2加强，2026-12-29）：勾了「视图中隐藏没被使用的节点」
+   * 这条 = 没用到的节点**从图里整个摘走**（复用停放 PARK 机制），不画、不算、
+   * 不参与出图＝切断后面的数据流；取消勾选原样装回，连线位置属性一个不丢。
+   * 默认开启（2026-12-29 改，判据随需求改第 1 次）：实测本机这版前端
+   * （comfyui_frontend_package / treeUtil-D6DGCNuK.js）的 drawNode 与
+   * computeVisibleNodes 通篇不看 node.visible，可见性只由 _visible_node_ids
+   * （每帧按视口重叠重算）决定 ⇒ 纯显示层隐藏在这版前端是空转，
+   * 用户原话「现在是组做到了，节点你没有给不显示」。关掉这条 = 什么都不藏。
+   */
+  focusHardRemove: true,
   /*
    * 镜像去重：序列化时把与 widgets_values 逐字相同的派生镜像
    * （widgets_values_named）换成下标表，载入时展开回来。
@@ -1033,6 +1321,11 @@ const CONFIG_DEFAULTS = {
   imageTitleButton: false,
   // v0.12.66：勾上 = 清空图片不弹提示框，撤销交给 Ctrl+Z
   imageClearNoAsk: false,
+  // v0.13.9：调试日志开关。开 = dbg() 的详细日志上控制台（平时静默，省刷屏）。
+  debugLog: false,
+  // v0.14.0 自定义跳页键：{ "页码(1起)": "combo" }，空对象 = 默认 Alt+1..9。
+  // combo 由 normalizeKeyEvent 生成（如 "alt+2"、"ctrl+alt+q"），与键盘布局无关。
+  pagerKeyMap: {},
 };
 
 /**
@@ -1060,7 +1353,7 @@ function pluginAssetUrl(relPath) {
   if (!p) return "";
   if (/^(https?:|data:|blob:)/i.test(p)) return p;
   const clean = p.replace(/^\.?\//, "");
-  return `/extensions/comfyui-preset-switch-plus/${clean}`;
+  return `/extensions/comfyui-preset-switch-Ultra/${clean}`;
 }
 
 /** 署名文案；留空则显示作者主页图标 */
@@ -1107,6 +1400,32 @@ function loadConfig() {
         config[key] = saved[key];
       }
     }
+    /*
+     * 一次性迁移：浏览器里存着旧默认（每页 8 条）的，一律归零回到老行为，
+     * 否则改了默认值对已有偏好无效（这条坑用户已吃过一次）。迁完打标记，
+     * 之后他在设置页主动填的分页值不再被动。
+     */
+    /*
+     * v0.14.1 反转上一版的一次性迁移（判据随需求改，第 1 次；
+     * 用户原话「修复功能4：分页菜单 + Alt+1..9 …必须真实生效」）。
+     * 旧迁移把所有人的 pageRoots 强制清零 = 永久关掉分页。
+     * 现在改成：被那次迁移清零过、且没再主动改过的，抬回默认 8 条；
+     * 用户显式设过非零值的原样保留（迁移不丢数据）。
+     */
+    if (!localStorage.getItem(`${CONFIG_KEY}:paging-on`)) {
+      if (Number(config.pageRoots) === 0) config.pageRoots = CONFIG_DEFAULTS.pageRoots;
+      globalThis.localStorage?.setItem(`${CONFIG_KEY}:paging-on`, "1");
+    }
+    /*
+     * v0.14.2 需求4 一次性迁移：默认值从 8 抬到 10，但老用户 localStorage 里存着
+     * 一份 pageRoots=8，loadConfig 会照抄它 ⇒ 光改 CONFIG_DEFAULTS 对已有偏好无效
+     * （同一个坑第二次）。这里只把**恰好等于旧默认 8** 的抬成 10；他主动填过的
+     * 任何其它值（3、5、20…）原样保留 = 迁移不丢数据。迁完打标记，只做一次。
+     */
+    if (!localStorage.getItem(`${CONFIG_KEY}:pager-10`)) {
+      if (Number(config.pageRoots) === 8) config.pageRoots = CONFIG_DEFAULTS.pageRoots;
+      globalThis.localStorage?.setItem(`${CONFIG_KEY}:pager-10`, "1");
+    }
   } catch (error) {
     console.warn(`[${EXTENSION_NAME}] config load failed`, error);
   }
@@ -1133,6 +1452,53 @@ function loadConfig() {
     config.jumpHotkey =
       CONFIG_DEFAULTS.jumpHotkey === config.hotkey ? "" : CONFIG_DEFAULTS.jumpHotkey;
   }
+  if (typeof config.focusHotkey !== "string") config.focusHotkey = CONFIG_DEFAULTS.focusHotkey;
+  if (typeof config.debugLog !== "boolean") config.debugLog = CONFIG_DEFAULTS.debugLog; // v0.13.9 迁移守卫
+  if (!config.pagerKeyMap || typeof config.pagerKeyMap !== "object" || Array.isArray(config.pagerKeyMap)) config.pagerKeyMap = {}; // v0.14.0 迁移守卫
+  /*
+   * 一次性迁移（方向反转，判据随需求改第 1 次）：上一版把默认值从 alt+f 挪到了
+   * alt+g；现在用户点名「Alt+F 改为聚焦模式」，见到旧默认值 alt+g 挪回 alt+f。
+   * 与上版同口径：宁可多挪不可漏挪，设置面板里随时能再改。
+   */
+  if (config.focusHotkey === "alt+g") {
+    console.warn(
+      `[${EXTENSION_NAME}] 聚焦快捷键按新约定从 alt+g 挪回 ${CONFIG_DEFAULTS.focusHotkey}（清红点改走 ${CONFIG_DEFAULTS.clearRedsHotkey}）`
+    );
+    config.focusHotkey = CONFIG_DEFAULTS.focusHotkey;
+  }
+  /*
+   * 聚焦快捷键和上面两个一样要互斥：三键里它优先级最低（最新加的），
+   * 撞了主键或跳转键都让它退回默认；默认值本身也撞就让位成空（关闭）。
+   */
+  if (
+    config.focusHotkey &&
+    (config.focusHotkey === config.hotkey || config.focusHotkey === config.jumpHotkey)
+  ) {
+    console.warn(
+      `[${EXTENSION_NAME}] 聚焦快捷键与主/跳转快捷键撞了（${config.focusHotkey}），已退回默认`
+    );
+    const fd = CONFIG_DEFAULTS.focusHotkey;
+    config.focusHotkey =
+      fd === config.hotkey || fd === config.jumpHotkey ? "" : fd;
+  }
+  // 第四个快捷键（清除所有红点）：同样四键互斥，它优先级最低，撞了退回默认。
+  if (typeof config.clearRedsHotkey !== "string")
+    config.clearRedsHotkey = CONFIG_DEFAULTS.clearRedsHotkey;
+  if (
+    config.clearRedsHotkey &&
+    (config.clearRedsHotkey === config.hotkey ||
+      config.clearRedsHotkey === config.jumpHotkey ||
+      config.clearRedsHotkey === config.focusHotkey)
+  ) {
+    console.warn(
+      `[${EXTENSION_NAME}] 清除红点快捷键与其他快捷键撞了（${config.clearRedsHotkey}），已退回默认`
+    );
+    const cd = CONFIG_DEFAULTS.clearRedsHotkey;
+    config.clearRedsHotkey =
+      cd === config.hotkey || cd === config.jumpHotkey || cd === config.focusHotkey
+        ? ""
+        : cd;
+  }
   // 空字符串也视为"未设置"并回退默认值，否则清空过一次署名/网址后，
   // 默认的作者主页链接就永久失效了
   if (!String(config.brand || "").trim()) config.brand = CONFIG_DEFAULTS.brand;
@@ -1146,6 +1512,20 @@ function loadConfig() {
     config.scaleMin = config.scaleMax;
     config.scaleMax = swap;
   }
+  // Ultra 需求4/5 新增三键：旧配置缺键 ⇒ 按默认（开启）迁移，不许静默变 false。
+  if (typeof config.pagerHotkeysEnabled !== "boolean")
+    config.pagerHotkeysEnabled = CONFIG_DEFAULTS.pagerHotkeysEnabled;
+  if (typeof config.forceHotkeys !== "boolean")
+    config.forceHotkeys = CONFIG_DEFAULTS.forceHotkeys;
+  if (typeof config.panelFixedOnZoomOut !== "boolean")
+    config.panelFixedOnZoomOut = CONFIG_DEFAULTS.panelFixedOnZoomOut;
+  // v0.14.x 面板 DOM 浮层开关：旧配置没有这个键 ⇒ 补成默认值（开）
+  if (typeof config.panelDomOverlay !== "boolean") {
+    config.panelDomOverlay = CONFIG_DEFAULTS.panelDomOverlay;
+  }
+  // 分页大小：0 = 关闭；取整防手改出 2.5 这类值
+  // 需求4：上限放宽到 100（用户要的输入范围），0 = 不分页照旧允许
+  config.pageRoots = Math.round(clampNumber(config.pageRoots, 0, 100, CONFIG_DEFAULTS.pageRoots));
 }
 
 function saveConfig() {
@@ -1495,7 +1875,9 @@ const WIDGET_BUTTONS = [
           updated_at: null,
         };
       }
-      switchPreset(node, key);
+      /* 聚焦下新增预设放行（2026-12-31 用户拍板）：新建＝切到新空预设，允许 */
+      switchPreset.__forcePass = true;
+      try { switchPreset(node, key); } finally { switchPreset.__forcePass = false; }
       app.graph?.setDirtyCanvas(true, true);
     },
   },
@@ -1516,7 +1898,9 @@ const WIDGET_BUTTONS = [
       if (!recordPreset(key)) return;
       node.__wpsExpanded = node.__wpsExpanded || {};
       node.__wpsExpanded[parentKey] = true;
-      switchPreset(node, key);
+      /* 聚焦下新增子模式放行（同上） */
+      switchPreset.__forcePass = true;
+      try { switchPreset(node, key); } finally { switchPreset.__forcePass = false; }
     },
   },
   {
@@ -1545,7 +1929,9 @@ const WIDGET_BUTTONS = [
       }
       const all = listAllKeys();
       if (all.length) {
-        switchPreset(node, all.includes(active) ? active : all[0]);
+        /* 删除后的兜底落位必须放行：否则控制器停在已删预设上＝状态污染 */
+        switchPreset.__forcePass = true;
+        try { switchPreset(node, all.includes(active) ? active : all[0]); } finally { switchPreset.__forcePass = false; }
       } else {
         refreshPresetWidgets(node);
       }
@@ -1698,6 +2084,56 @@ function clearExclusions() {
   return keys.length;
 }
 
+/* ------------------------------------------------------------------ *
+ *  聚焦排除（Ultra 需求6，2026-12-30 用户点名「还有聚焦排除功能，和里面
+ *  类似，可以把他放到一起」）：名单里的节点聚焦模式永不藏、永不摘走，
+ *  哪怕当前预设没用到它。与「排除记录」同住工作流 store（节点 id 只在
+ *  本工作流内有意义），UI 共用排除清单对话框 + 右键菜单入口。
+ * ------------------------------------------------------------------ */
+
+/**
+ * 调试日志（v0.13.9）：config.debugLog 开着才往控制台打。
+ * 用法：dbg("停放耗时", ms) ⇒ 输出 "[PresetSwitchUltra][dbg] 停放耗时 12"。
+ * 日常详细日志一律走这里，别再裸 console.log 刷屏。
+ */
+function dbg(...args) {
+  if (config.debugLog !== true) return;
+  console.log(`[${EXTENSION_NAME}][dbg]`, ...args);
+}
+
+/** store.focusExcluded 的引用；顺带保证它存在 */
+function focusExcludedMap() {
+  const store = ensureStore();
+  if (!store) return {};
+  if (!store.focusExcluded || typeof store.focusExcluded !== "object") store.focusExcluded = {};
+  return store.focusExcluded;
+}
+
+/** 这个节点是不是被"聚焦排除"了（聚焦时永远可见） */
+function isNodeFocusExcluded(node) {
+  const key = exclusionKeyOf(node);
+  if (key === null) return false;
+  return Object.prototype.hasOwnProperty.call(focusExcludedMap(), key);
+}
+
+/** 把一个节点加进 / 移出聚焦排除名单。返回 true = 名单真的变了 */
+function setNodeFocusExcluded(node, excluded) {
+  const key = exclusionKeyOf(node);
+  if (key === null) return false;
+  const map = focusExcludedMap();
+  if (excluded) {
+    const title = String(node?.title || node?.type || "");
+    const type = String(node?.type || "");
+    const before = map[key];
+    if (before && before.title === title && before.type === type) return false;
+    map[key] = { title, type, at: Date.now() };
+    return true;
+  }
+  if (!Object.prototype.hasOwnProperty.call(map, key)) return false;
+  delete map[key];
+  return true;
+}
+
 /** 名单里仍然存在的节点，按 id 排序，供界面显示 */
 function excludedNodeList() {
   const map = excludedMap();
@@ -1787,6 +2223,8 @@ function installExclusionContextMenu() {
         if (targets.length) {
           const excludedCount = targets.filter((n) => isNodeExcluded(n)).length;
           const allExcluded = excludedCount === targets.length;
+          const focusCount = targets.filter((n) => isNodeFocusExcluded(n)).length;
+          const allFocusLocked = focusCount === targets.length;
           const suffix = targets.length > 1 ? `（${targets.length} 个节点）` : "";
 
           result.push(null);
@@ -1803,6 +2241,27 @@ function installExclusionContextMenu() {
               if (changed) refreshAfterExclusionChange();
               console.log(
                 `[${EXTENSION_NAME}] ${want ? "排除" : "恢复"}了 ${changed} 个节点的记录` +
+                  `（右键菜单，共选中 ${targets.length} 个）`
+              );
+            },
+          });
+          result.push({
+            content: allFocusLocked
+              ? `🔓 聚焦时不再总显示 / Auto-hide in focus${suffix}`
+              : `🔒 聚焦时总显示 / Always show in focus${suffix}`, // Ultra 需求6
+            callback: () => {
+              const want = !allFocusLocked;
+              let changed = 0;
+              for (const target of targets) {
+                if (setNodeFocusExcluded(target, want)) changed += 1;
+              }
+              if (changed) {
+                try { applyFocusVisibility(); } catch (error) {}
+                try { syncFocusHard(); } catch (error) {}
+                app.graph?.setDirtyCanvas(true, true);
+              }
+              console.log(
+                `[${EXTENSION_NAME}] ${want ? "锁定" : "解锁"}了 ${changed} 个节点的聚焦可见` +
                   `（右键菜单，共选中 ${targets.length} 个）`
               );
             },
@@ -1850,13 +2309,44 @@ function installExclusionContextMenu() {
 function captureNodeWidgetValues(node) {
   const widgets = {};
   if (!Array.isArray(node?.widgets)) return widgets;
-  for (const widget of node.widgets) {
+  /*
+   * Ultra 需求1「风格节点选择有时不能被记录」的三洞修复（2026-12-29）：
+   *  ① combo 的 widget.value 尚未同步（部分插件只写 node.widgets_values）
+   *     → 值取不到时按索引回退读 widgets_values；
+   *  ② 同名 / 空名控件在同名键上互相覆盖 → 第二个起改用 "name#索引" 键；
+   *  ③ 读取侧（nodeMatchesSnapshot / applyStateToNode）用 snapshotKeyFor
+   *     同时认旧键（纯 name）和新键，老记录全兼容。
+   */
+  const seen = {};
+  const arr = Array.isArray(node.widgets_values) ? node.widgets_values : null;
+  for (let i = 0; i < node.widgets.length; i += 1) {
+    const widget = node.widgets[i];
     if (isWidgetSnapshotSkipped(widget)) continue;
-    const value = snapshotWidgetValue(widget.value);
+    let value = snapshotWidgetValue(widget.value);
+    if (typeof value === "undefined" && arr) {
+      value = snapshotWidgetValue(arr[Number.isInteger(widget.index) ? widget.index : i]);
+    }
     if (typeof value === "undefined") continue;
-    widgets[widget.name] = value;
+    const base = typeof widget.name === "string" ? widget.name : "";
+    const key = Object.prototype.hasOwnProperty.call(seen, base)
+      ? `${base || "widget"}#${i}`
+      : base;
+    seen[base] = true;
+    widgets[key] = value;
   }
   return widgets;
+}
+
+/**
+ * 在快照对象里找一个控件对应的键：先认旧键（widget.name），再认 Ultra 新加的
+ * 消重键 "name#索引"。找不到返回 null。比对与套用两侧共用，保证口径一致。
+ */
+function snapshotKeyFor(widget, index, snapshotWidgets) {
+  if (!widget || !snapshotWidgets) return null;
+  const base = typeof widget.name === "string" ? widget.name : "";
+  if (Object.prototype.hasOwnProperty.call(snapshotWidgets, base)) return base;
+  const alt = `${base || "widget"}#${index}`;
+  return Object.prototype.hasOwnProperty.call(snapshotWidgets, alt) ? alt : null;
 }
 
 function captureNodeState(node) {
@@ -3049,6 +3539,18 @@ function sameWidgetValue(a, b) {
 function nodeMatchesSnapshot(node, snap) {
   if (!node || !snap) return false;
 
+  /*
+   * v0.14.2 需求1：改名也算动过 ⇒ 要比标题。原来这里只比 mode/bypass/widgets，
+   * 快照里明明存了 title（captureNodeState）却没人比，所以重命名永远不冒红点。
+   * 取值口径与 captureNodeState 完全一致（title 空时回落到 type），否则每次刷新
+   * 都会因为"未命名 vs 类型名"这种写法差异误报黄点。
+   * fail-open：老快照没有 title 字段（typeof !== "string"）就跳过这项，别把历史预设集体判脏。
+   */
+  if (typeof snap.title === "string") {
+    const titleNow = node.title || node.type || "";
+    if (titleNow !== snap.title) return false;
+  }
+
   const modeNow = typeof node.mode === "number" ? node.mode : null;
   const modeWas = typeof snap.mode === "number" ? snap.mode : null;
   if (modeNow !== modeWas) return false;
@@ -3059,12 +3561,58 @@ function nodeMatchesSnapshot(node, snap) {
 
   const snapWidgets = stateWidgets(snap);
   if (!snapWidgets || !Array.isArray(node.widgets)) return true;
-  for (const widget of node.widgets) {
+  for (let i = 0; i < node.widgets.length; i += 1) {
+    const widget = node.widgets[i];
     if (isWidgetSnapshotSkipped(widget)) continue;
-    if (!Object.prototype.hasOwnProperty.call(snapWidgets, widget.name)) continue;
-    if (!sameWidgetValue(widget.value, snapWidgets[widget.name])) return false;
+    /*
+     * v0.14.3 回退（用户指令：去开源仓看之前的状态记录是什么样，先恢复回来）。
+     * 主口径回到发布版 v0.12.66：按 widget.name 直接取值比对。Ultra 中间那版
+     * 只认 snapshotKeyFor，一旦实时控件下标与记录时不一致就返回 null → continue,
+     * 整条比对被静默跳过（红点该冒不冒）。消重键 "name#i" 降级为附加命中。
+     */
+    const base = typeof widget.name === "string" ? widget.name : "";
+    let wanted;
+    if (Object.prototype.hasOwnProperty.call(snapWidgets, base)) {
+      wanted = snapWidgets[base];
+    } else {
+      const alt = `${base || "widget"}#${i}`;
+      if (!Object.prototype.hasOwnProperty.call(snapWidgets, alt)) continue;
+      wanted = snapWidgets[alt];
+    }
+    if (!sameWidgetValue(widget.value, wanted)) return false;
   }
   return true;
+}
+
+/**
+ * 节点被聚焦模式硬摘走（parkOne：从图上 remove，不是删除）之后，
+ * app.graph.getNodeById 拿不到它，原来的写法一律 continue ⇒
+ * 用户改了提示词也不冒"待记录"黄点（2026-12-29 用户报「红点给改没了」）。
+ * 这里改成：停放区里有这条记录，就用停放时存下的 serialize 造一个不入图的
+ * 幽灵节点，照旧走 nodeMatchesSnapshot 比对。
+ * 保守判定：只有明确比出不一致才算脏；任何一步取不到都返回 false，
+ * 免得面板一直黄着。
+ */
+function parkedNodeDiffers(nodeId, snap) {
+  if (!snap) return false;
+  const rec = parkStore()?.nodes?.[String(nodeId)];
+  if (!rec || typeof rec.json !== "string") return false;
+  let data = null;
+  try {
+    data = JSON.parse(rec.json);
+  } catch (_) {
+    return false;
+  }
+  if (!data || !data.type || typeof LiteGraph === "undefined") return false;
+  let ghost = null;
+  try {
+    ghost = LiteGraph.createNode(data.type);
+    if (!ghost) return false;
+    ghost.configure(data);
+  } catch (_) {
+    return false;
+  }
+  return !nodeMatchesSnapshot(ghost, snap);
 }
 
 /** 未记录 / 待记录 / 已记录 */
@@ -3079,16 +3627,41 @@ function computePresetState(key) {
     // 拿"它变没变"来判定这份预设脏不脏是错的（会让面板一直黄着）
     if (excludedIds.has(String(nodeId))) continue;
     const node = app.graph?.getNodeById?.(Number(nodeId));
-    // 节点被删掉属于"缺失节点"，不在这里判为有改动
-    if (!node) continue;
+    // 节点不在图上：可能是真删了（属"缺失节点"，交给下面的 missing_nodes），
+    // 也可能是被聚焦摘走了 —— 摘走的照样要判改动，否则红点会消失。
+    if (!node) {
+      if (parkedNodeDiffers(nodeId, preset.nodes[nodeId])) return STATE_DIRTY;
+      continue;
+    }
     if (!nodeMatchesSnapshot(node, preset.nodes[nodeId])) return STATE_DIRTY;
   }
 
   // 记录过的节点被删掉了：预设已经不完整，单独一个状态
   if (Array.isArray(preset.missing_nodes) && preset.missing_nodes.length) return STATE_MISSING;
 
-  // 注意：这里故意不把"后来又加了新节点"算成改动。
-  // 否则新建一个预设后，所有已记录节点都成了"新节点"，别的预设会集体变黄。
+  /*
+   * v0.14.2 需求1（判据随需求改，第 1 次）：这里原来写着「故意不把后来又加了
+   * 新节点算成改动」，理由是怕别的预设集体变黄 —— 代价就是用户报的病：
+   * 新建节点、加一条 UNet加载器，面板照样"已记录"，红点只剩删除才冒。
+   * 用户原话「红点是记录所有的改动，方便回去之前的参数」⇒ 曾按他要的补回来。
+   * 图上存在**这份预设没记录、也没被排除**的节点 = 有没记进去的改动 ⇒ 待记录。
+   * v0.14.3 回退（用户指令：先恢复开源仓那版状态记录）：这条在发布版 v0.12.66 里
+   * 是明确关掉的，实测你这份工作流图上有 ~246 个节点、单条预设只记 120~181 个，
+   * 于是它恒为真 —— 面板一片橙点、和底部「待记录·当前 0」互相对不上，正是报的病。
+   * （本行一度改成 === true 想默认关掉它，实测是空刀：CONFIG_DEFAULTS L1223 就是
+   *  redOnNewNodes:true，两种写法真机等价 ⇒ 已还原，口径问题改在计数侧统一。）
+   */
+  if (config.redOnNewNodes !== false) {
+    for (const node of getAllNodes()) {
+      if (!node || typeof node.id === "undefined") continue;
+      const id = String(node.id);
+      if (preset.nodes[id]) continue;
+      if (excludedIds.has(id)) continue;
+      return STATE_DIRTY;
+    }
+  }
+
+  // 已记录节点全部一致、也没有未记录的新节点 ⇒ 已记录
   return STATE_SYNCED;
 }
 /* ------------------------------------------------------------------ *
@@ -3168,7 +3741,9 @@ const PARK_KEY = "comfyui_preset_switch_plus_parked";
 const PARK_VERSION = 1;
 
 function parkEnabled() {
-  return config.parkUntracked === true;
+  /* 聚焦硬摘开着时也走停放通道：切预设前的"先装回"与套用后的"再摘走"自动生效 */
+  return config.parkUntracked === true ||
+    (config.focusHideUnused === true && config.focusHardRemove !== false);
 }
 
 function parkStore() {
@@ -3185,17 +3760,40 @@ function parkStore() {
 }
 
 /* graph.links 新版是对象、个别分支是 Map：两个小助手抹平 */
+/** 把一条连线抹平成数组形状；已经是数组的原样返回。 */
+function wpsLinkNorm(l) {
+  if (!l || Array.isArray(l)) return l;
+  return [l.id, l.origin_id, l.origin_slot, l.target_id, l.target_slot, l.type];
+}
+
 function wpsLinksAll() {
   const links = app.graph?.links;
   if (!links) return [];
-  if (typeof Map === "function" && links instanceof Map) return Array.from(links.values());
-  return Object.keys(links).map((key) => links[key]);
+  const raw =
+    typeof Map === "function" && links instanceof Map
+      ? Array.from(links.values())
+      : Object.keys(links).map((key) => links[key]);
+  // 新前端运行时 link 表存的是 LLink 对象（字段 origin_id/target_id），老版是数组。
+  // 统一抹平成数组形状，否则按 l[1]/l[3] 下标的读法在新前端全是 undefined
+  // （实测：停放时一条线都存不下，装回后连线全丢）。
+  return raw.map((l) => wpsLinkNorm(l));
 }
 function wpsLinkPut(link) {
   const links = app.graph?.links;
   if (!links) return;
-  if (typeof Map === "function" && links instanceof Map) links.set(link[0], link);
-  else links[link[0]] = link;
+  if (typeof Map === "function" && links instanceof Map) {
+    // 实测：新版这个 Map 塞普通数组会被静默吞掉（set 完 get 就没了），只认 LLink 实例。
+    const Ctor = LiteGraph.LLink;
+    if (!Ctor) return;
+    const ll = new Ctor();
+    ll.id = link[0];
+    ll.origin_id = link[1];
+    ll.origin_slot = link[2];
+    ll.target_id = link[3];
+    ll.target_slot = link[4];
+    ll.type = link[5];
+    links.set(ll.id, ll);
+  } else links[link[0]] = link;
 }
 
 /** 摘走一个节点：先把它自己 + 碰到的连线存进 extra，再从图里删掉。 */
@@ -3214,9 +3812,18 @@ function parkOne(node, ownerKey) {
     .map((l) => JSON.parse(JSON.stringify(l)));
   const store = parkStore();
   if (!store) return false;
+  // idx：摘走前它在 graph._nodes 里的**基线下标**。装回时按这个位置插回去，
+  // 否则 add() 只能追加到末尾 ⇒ 全图次序被打乱（判定器 orderSame=false）。
+  // 必须读摘之前打好的 __wpsBaseIdx，不能当场 indexOf：摘的循环每删一个
+  // _nodes 就缩一位，相邻一批的 indexOf 会全部塌成同一个数
+  // （实测 8 条记录的 idx 全是 221 ⇒ 同位互顶、组内反序，_up29\probe_order.py）。
+  const idx = Number.isFinite(node.__wpsBaseIdx)
+    ? node.__wpsBaseIdx
+    : (Array.isArray(app.graph?._nodes) ? app.graph._nodes.indexOf(node) : -1);
   store.nodes[String(id)] = {
     json,
     links,
+    idx: Number.isFinite(idx) ? idx : -1,
     owner: String(ownerKey),
     ts: Date.now(),
     type: String(node.type || ""),
@@ -3259,14 +3866,90 @@ function restoreOne(rec) {
   if (app.graph?.getNodeById?.(node.id)) throw new Error("#" + node.id + " 已被占用，不覆盖");
   app.graph.add(node);
   if (Number(app.graph.last_node_id || 0) < Number(node.id)) app.graph.last_node_id = Number(node.id);
+  // 回到摘走前的下标（老记录没有 idx 的就保持追加，不动）。
+  if (Number.isFinite(rec.idx) && rec.idx >= 0 && Array.isArray(app.graph._nodes)) {
+    const at = app.graph._nodes.indexOf(node);
+    if (at > -1) {
+      app.graph._nodes.splice(at, 1);
+      app.graph._nodes.splice(Math.min(Number(rec.idx), app.graph._nodes.length), 0, node);
+    }
+  }
   let linksOk = 0;
   for (const l of Array.isArray(rec.links) ? rec.links : []) {
     if (wpsRelink(l)) linksOk += 1;
   }
   const got = JSON.stringify(node.serialize());
+  // order 是 LiteGraph computeExecutionOrder 算出的全图序号：装回必然打乱它
+  // （依赖关系没变、执行结果不变），不属于节点自身数据，自证时剔除后再比。
+  const stripOrder = (s) => {
+    try {
+      const o = JSON.parse(s);
+      delete o.order;
+      return JSON.stringify(o);
+    } catch (error) {
+      return s;
+    }
+  };
+  /*
+   * 放宽的那把尺子（只放宽易变字段，其余仍逐字节全等）：
+   * LiteGraph 装回后会把 properties / inputs / outputs 重新序列化一遍
+   * （实测残留 22 条的差异键几乎全是这几个），逐字节比必然不过 ⇒ 僵尸记录越攒越多。
+   * 这里只允许差异落在 VOLATILE_KEYS 内，且语义字段 SEM_KEYS 必须一模一样、
+   * 槽位数量必须一样；任何其它字段不同一律算不通过（宁可不删）。
+   */
+  const VOLATILE_KEYS = new Set(["order", "properties", "inputs", "outputs"]);
+  const SEM_KEYS = ["type", "pos", "size", "mode", "title", "color", "bgcolor", "widgets_values"];
+  /*
+   * 「两边都是空值」视作一样（真因读数 _up29\bad4.txt：5796 / 5813 卡在
+   *   widgets_values：[""] → undefined）。摘走时那个 widget 存的是空串，
+   *   configure + add 之后 LiteGraph 重新序列化时干脆不输出这个键。
+   *   空串和"没这个键"出图都走默认值，不是丢数据。
+   * 边界钉死：必须 A、B **同时**为空才放行 —— A=["一只猫"] B=undefined 照样判不过，
+   *   那正是 widget 内容被吃掉的样子，宁可不删记录也不许装作装好了。
+   */
+  const allEmpty = (v) => {
+    if (v === undefined || v === null || v === "") return true;
+    // 数组和对象看叶子：{"gh_image_video_comparer":""} 这种第三方私有字段
+    // （读数 _up29\bad6.txt）configure() 不认、序列化回来必然消失，全空即无损。
+    if (Array.isArray(v) || typeof v === "object") return Object.values(v).every(allEmpty);
+    // 0 / false 是合法的 widget 值，绝不当成空 —— A=[0] B=undefined 照样判死。
+    return false;
+  };
+  // 返回 ""＝通过；否则返回第一个致命差异（装不回来时用户得看见到底差在哪，
+  // 不能只说"字段差有"——实测有两条事后逐键比只差 order/inputs/properties 三个
+  // 易变字段却仍判不过，没有这个原因串就只能靠猜（_up29\probe_two.py）。
+  const looseWhy = (a, b) => {
+    try {
+      const A = JSON.parse(a);
+      const B = JSON.parse(b);
+      for (const key of SEM_KEYS) {
+        if (JSON.stringify(A[key]) !== JSON.stringify(B[key]) && !(allEmpty(A[key]) && allEmpty(B[key]))) {
+          return "语义字段 " + key + "：" + String(JSON.stringify(A[key])).slice(0, 60) +
+            " → " + String(JSON.stringify(B[key])).slice(0, 60);
+        }
+      }
+      const count = (o, key) => (Array.isArray(o[key]) ? o[key].length : -1);
+      if (count(A, "inputs") !== count(B, "inputs")) return "输入槽数 " + count(A, "inputs") + "→" + count(B, "inputs");
+      if (count(A, "outputs") !== count(B, "outputs")) return "输出槽数 " + count(A, "outputs") + "→" + count(B, "outputs");
+      for (const key of new Set([...Object.keys(A), ...Object.keys(B)])) {
+        if (VOLATILE_KEYS.has(key)) continue;
+        // 同一条空值豁免（真因读数 _up29\bad5.txt：致命串写的是"字段 widgets_values"
+        // 而不是"语义字段"，说明它死在这个通用遍历上 —— 上面放行了一半、这里漏了）。
+        if (JSON.stringify(A[key]) !== JSON.stringify(B[key]) && !(allEmpty(A[key]) && allEmpty(B[key]))) {
+          return "字段 " + key + "：" + String(JSON.stringify(A[key])).slice(0, 60) +
+            " → " + String(JSON.stringify(B[key])).slice(0, 60);
+        }
+      }
+      return "";
+    } catch (error) {
+      return "解析失败 " + error.message;
+    }
+  };
+  const why = looseWhy(rec.json, got);
   return {
     node,
-    same: rec.json === got,
+    same: rec.json === got || stripOrder(rec.json) === stripOrder(got) || why === "",
+    why,
     linksMissing: (Array.isArray(rec.links) ? rec.links.length : 0) - linksOk,
   };
 }
@@ -3277,7 +3960,20 @@ function wpsRestoreFor(k, trackedNodeIds) {
   if (!store) return 0;
   let done = 0;
   const bad = [];
-  for (const id of (trackedNodeIds || []).map(String)) {
+  // 失败记录的 id 另存一份，给下面的"补线轮"用（bad 里是给人看的文案）。
+  const badIds = new Set();
+  // 按摘走时的原下标升序装回：定位插入只有在 idx 从小到大处理时才互不干扰。
+  const pending = Array.from(new Set((trackedNodeIds || []).map(String))).filter((id) => {
+    if (app.graph?.getNodeById?.(Number(id))) return false;
+    const rec = store.nodes[id];
+    return !!(rec && typeof rec.json === "string");
+  });
+  pending.sort((a, b) => {
+    const ia = Number.isFinite(store.nodes[a].idx) ? store.nodes[a].idx : Number.MAX_SAFE_INTEGER;
+    const ib = Number.isFinite(store.nodes[b].idx) ? store.nodes[b].idx : Number.MAX_SAFE_INTEGER;
+    return ia - ib;
+  });
+  for (const id of pending) {
     if (app.graph?.getNodeById?.(Number(id))) continue;
     const rec = store.nodes[id];
     if (!rec || typeof rec.json !== "string") continue;
@@ -3287,15 +3983,43 @@ function wpsRestoreFor(k, trackedNodeIds) {
         delete store.nodes[id];
         done += 1;
       } else {
-        bad.push(id + "(字段差" + (r.same ? "无" : "有") + " 缺线" + r.linksMissing + ")");
+        bad.push(id + "(字段差" + (r.same ? "无" : "有:" + r.why) + " 缺线" + r.linksMissing + ")");
+        if (r.same) badIds.add(String(id)); // 字段过得去、只差线的才有救
       }
     } catch (error) {
       bad.push(id + "(" + error.message + ")");
     }
   }
+  /*
+   * 补线轮。上面是一个一个装的，而 wpsRelink 拿不到连线对端就返回 false ——
+   * 只要那条线的另一头此刻还停在 extra 里（没轮到它装回），这条线当场就算"缺线"，
+   * 记录于是赖着不删（实测 11 条残留全是缺线≥1，_up29\probe_bad.py 的 error 读数）。
+   * 全部装完后再扫一遍：这会儿两端都在图上了，接得上就销账。
+   */
+  const fixedIds = new Set();
+  if (badIds.size) {
+    for (const id of badIds) {
+      const rec = store.nodes[id];
+      if (!rec || !app.graph?.getNodeById?.(Number(id))) continue;
+      const all = Array.isArray(rec.links) ? rec.links : [];
+      let ok = 0;
+      for (const l of all) if (wpsRelink(l)) ok += 1;
+      if (all.length === ok) {
+        delete store.nodes[id];
+        done += 1;
+        fixedIds.add(id);
+      }
+    }
+    if (fixedIds.size) {
+      console.log(`[${EXTENSION_NAME}] 停放：补线轮接好并销账 ${fixedIds.size} 个（预设 ${k}）`);
+    }
+  }
   if (done) console.log(`[${EXTENSION_NAME}] 停放：装回 ${done} 个节点（预设 ${k}）`);
-  if (bad.length) {
-    console.warn(`[${EXTENSION_NAME}] 停放：${bad.length} 个没装回来 → ${bad.join(", ")}（extra 里的数据未删）`);
+  const still = bad.filter((s) => !fixedIds.has(String(s).split("(")[0]));
+  if (still.length) {
+    // 必须是 error：wpsQuietOn 把 log/info/warn/trace/debug 全静音了（只留 error），
+    // 挂 warn 上＝这条唯一的原因汇报被自家静音器吞掉，用户永远看不见为什么没装回。
+    console.error(`[${EXTENSION_NAME}] 停放：${still.length} 个没装回来 → ${still.join(", ")}（extra 里的数据未删）`);
   }
   return done;
 }
@@ -3303,10 +4027,18 @@ function wpsRestoreFor(k, trackedNodeIds) {
 /** 切到 k 之后：这份预设用不到的节点全部停放。 */
 function wpsParkUntracked(k, trackedSet) {
   let parked = 0;
-  for (const node of getAllNodes()) {
+  // 摘之前先给全图打基线下标（parkOne 记的就是它）。LiteGraph 的 serialize()
+  // 不输出自定义属性，所以这个标记不会进 json、不影响逐字节自证。
+  const baseList = getAllNodes();
+  for (let i = 0; i < baseList.length; i += 1) baseList[i].__wpsBaseIdx = i;
+  // .slice() 是必须的：getAllNodes() 返回的就是 graph._nodes 这个活数组，
+  // parkOne 里的 app.graph.remove(node) 会 splice 它 ⇒ 边遍历边删必然跳元素。
+  // 实测对照（同一张 250 节点的图）：不复制 250 只访问到 125、删 125；
+  // 复制后 234 个全删成功 0 失败（_up29\probe_loopleft.py，2026-12-29）。
+  for (const node of getAllNodes().slice()) {
     if (!node || typeof node.id === "undefined") continue;
     if (node.type === TARGET_NODE_NAME) continue; // 控制器永远留在图上
-    if (isNodeExcluded(node)) continue; // 用户明确排除的不动
+    if (isNodeExcluded(node) || isNodeFocusExcluded(node)) continue; // 用户明确排除/聚焦锁定的不动（Ultra 需求6）
     if (trackedSet.has(String(node.id))) continue;
     if (parkOne(node, k)) parked += 1;
   }
@@ -3329,8 +4061,11 @@ function wpsParkUntracked(k, trackedSet) {
 function wpsLinkGet(lid) {
   const links = app.graph?.links;
   if (!links) return null;
-  if (typeof Map === "function" && links instanceof Map) return links.get(lid) || null;
-  return links[lid] || null;
+  const raw =
+    typeof Map === "function" && links instanceof Map
+      ? links.get(lid) || null
+      : links[lid] || null;
+  return wpsLinkNorm(raw); // 调用点按 link[3] 下标读，这里统一抹平
 }
 
 let wpsQuietSaved = null;
@@ -3379,7 +4114,7 @@ function wpsParkDead(k, trackedNodeIds, preset) {
     const node = app.graph?.getNodeById?.(Number(id));
     if (!node) continue;
     if (node.type === TARGET_NODE_NAME) continue; // 控制器永远留在图上
-    if (isNodeExcluded(node)) continue; // 用户明确排除的不动
+    if (isNodeExcluded(node) || isNodeFocusExcluded(node)) continue; // 用户明确排除/聚焦锁定的不动（Ultra 需求6）
     cand.add(String(node.id));
   }
   if (!cand.size) return 0;
@@ -3598,10 +4333,23 @@ function applyStateToNode(node, state) {
 
   const wanted_widgets = stateWidgets(state);
   if (wanted_widgets && Array.isArray(node.widgets)) {
-    for (const widget of node.widgets) {
+    for (let i = 0; i < node.widgets.length; i += 1) {
+      const widget = node.widgets[i];
       if (isWidgetSnapshotSkipped(widget)) continue;
-      if (!Object.prototype.hasOwnProperty.call(wanted_widgets, widget.name)) continue;
-      const wanted = wanted_widgets[widget.name];
+      /*
+       * v0.14.3 回退（同上）：套用侧也回到发布版的按 widget.name 取值。
+       * 这里是唯一的写入口 —— 之前 key===null 就 continue，等于一个控件都不写,
+       * 表现就是用户报的「点不同预设恢复结果一样、也不报错」。消重键仅作附加命中。
+       */
+      const base = typeof widget.name === "string" ? widget.name : "";
+      let wanted;
+      if (Object.prototype.hasOwnProperty.call(wanted_widgets, base)) {
+        wanted = wanted_widgets[base];
+      } else {
+        const alt = `${base || "widget"}#${i}`;
+        if (!Object.prototype.hasOwnProperty.call(wanted_widgets, alt)) continue;
+        wanted = wanted_widgets[alt];
+      }
       if (widget.value === wanted) continue;
       try {
         widget.value = Array.isArray(wanted) ? wanted.slice() : wanted;
@@ -3714,9 +4462,19 @@ function applyPresetState(key, { trackMissing = true } = {}) {
   /* 视图卡顿修复：从这里开始批量，整批只标脏一次（见 wpsBeginBatch / wpsEndBatch） */
   wpsBeginBatch();
 
+  /*
+   * 【正在停放 ≠ 缺失】（2026-12-31 修「聚焦下切记录 → 缺 N 个节点」）
+   * previewMissingNodes(:9878) 早就豁免了停放节点，唯独切换这一瞬间漏了：
+   * 聚焦硬摘先摘后装的时序里，任何一个此刻还躺在 extra 里的节点都会在这里
+   * 被写成 missing_nodes（红点），而数据其实完好、下一轮就会原样装回。
+   * 口径与 :9890 完全一致。
+   */
+  const parkedNow = parkEnabled() ? (parkStore()?.nodes || {}) : {};
+
   for (const nodeId of trackedNodeIds) {
     const node = app.graph?.getNodeById?.(Number(nodeId));
     if (!node) {
+      if (parkedNow[String(nodeId)]) continue; // 正停放的还在（在 extra 里），不算缺失
       const recorded = preset.nodes?.[nodeId] || {};
       if (trackMissing && !missing.some((e) => nodeInfoOf(e).id === String(nodeId))) {
         missing.push({
@@ -3754,6 +4512,10 @@ function applyPresetState(key, { trackMissing = true } = {}) {
   }
 
   wpsEndBatch();
+  // Ultra 需求2：切完预设按聚焦模式重算可见性（没开勾时只做一次全还原，幂等）
+  try { applyFocusVisibility(); } catch (error) { console.warn(`[${EXTENSION_NAME}] 聚焦模式刷新失败`, error); }
+  // Ultra 需求2加强：聚焦硬摘开着时，按"全部控制器当前预设的并集"校正摘/装
+  try { syncFocusHard(); } catch (error) { console.warn(`[${EXTENSION_NAME}] 聚焦硬摘同步失败`, error); }
   console.log(`[${EXTENSION_NAME}] applied preset ${k}`);
   return { ok: true, missing };
 }
@@ -3802,6 +4564,266 @@ function forgetMissingNodes(key) {
   app.graph?.setDirtyCanvas(true, true);
   console.log(`[${EXTENSION_NAME}] forgot ${missing.length} missing node(s) in preset ${k}`);
   return true;
+}
+
+/**
+ * Ultra 需求3（2026-12-29）：一键清除所有红点。
+ * 对所有还挂着 missing_nodes 的记录逐条走 forgetMissingNodes 同一套摘除逻辑，
+ * 不另起口径。返回清掉的记录条数。
+ */
+function forgetAllMissingNodes() {
+  const store = ensureStore();
+  if (!store) return 0;
+  let cleared = 0;
+  for (const [key, preset] of Object.entries(store.presets || {})) {
+    if (!preset || !Array.isArray(preset.missing_nodes) || !preset.missing_nodes.length) continue;
+    if (forgetMissingNodes(key)) cleared += 1;
+  }
+  if (cleared) {
+    app.graph?.setDirtyCanvas(true, true);
+    console.log(`[${EXTENSION_NAME}] 一键清除红点：${cleared} 条记录的缺失提示已摘掉`);
+  }
+  return cleared;
+}
+
+/* ------------------------------------------------------------------ *
+ *  Ultra 需求2（2026-12-29）：聚焦模式
+ *
+ *  勾选后，视图里隐藏"当前状态下没被使用的节点"——只动 node.visible
+ *  （纯显示层），记录数据、mode、连线一概不碰；取消勾选全部还原。
+ *  控制器节点与"排除记录"的节点永远保持可见（前者是操作入口，
+ *  后者按语义完全交给用户手动管）。
+ * ------------------------------------------------------------------ */
+
+/** 收集所有开关节点"当前选中预设"引用到的节点 id 集合 */
+function collectActiveNodeIds() {
+  const ids = new Set();
+  let hasController = false;
+  for (const node of getAllNodes()) {
+    if (node?.type !== TARGET_NODE_NAME) continue;
+    hasController = true;
+    ids.add(String(node.id));
+    const key = currentKeyOfNode(node);
+    const preset = ensureStore()?.presets?.[key];
+    if (!preset) continue;
+    for (const id of Object.keys(preset.nodes || {})) ids.add(String(id));
+    for (const id of Array.isArray(preset.node_ids) ? preset.node_ids : []) {
+      ids.add(String(id));
+    }
+  }
+  return { ids, hasController };
+}
+
+/*
+ * 「失效」节点判定（Ultra 需求2补口 2026-12-29）：
+ * mode=NEVER(0，界面里的"静音") / mode=BYPASS(4，"旁路")，或带 bypass 标记。
+ * 这类节点不参与执行，用户说的"失效的内容"就是它。它们既该在聚焦时藏掉，
+ * 也不该再被算成"组里还有内容"从而把组框撑在视图里。
+ * 只读 mode/bypass，一律不改——取消聚焦后 visible 全部还原，节点状态原样不动。
+ */
+const MODE_NEVER = Number.isFinite(globalThis?.LiteGraph?.NEVER) ? globalThis.LiteGraph.NEVER : 0;
+function isNodeDead(node) {
+  if (!node) return false;
+  if (node.bypass === true) return true;
+  return node.mode === MODE_BYPASS || node.mode === MODE_NEVER;
+}
+
+/** 按设置重算全图可见性；返回本次隐藏/恢复的数量 */
+function applyFocusVisibility() {
+  const on = config.focusHideUnused === true;
+  const { ids, hasController } = on ? collectActiveNodeIds() : { ids: null, hasController: false };
+  // 画布上没有控制器时不许全藏（没有"当前状态"可言）
+  const hideMode = on && hasController;
+  // Ultra 需求2补口（2026-12-29）：静音/旁路的节点属于"失效内容"，聚焦时一并藏掉。
+  // 用户原话「判断就是红框内，失效的内容，要隐藏……相关组也要一起不显示在视图里」。
+  // 实测读数（X_WIDE_Qwen+image+2.1整合工作流.json，聚焦开、preset_index=0）：
+  // 旧口径下 42 个活组里 40 个成员全是 never/bypass，一个真在跑的都没有 ⇒ 框全留着。
+  let hidden = 0;
+  let shown = 0;
+  for (const node of getAllNodes()) {
+    if (!node || typeof node.id === "undefined") continue;
+    if (node.type === TARGET_NODE_NAME) {
+      if (node.visible !== true) node.visible = true;
+      continue;
+    }
+    // 「排除记录」与「聚焦排除」（Ultra 需求6）的节点都始终可见，
+    // 后者哪怕当前预设没用到、甚至已旁路，也永不藏。
+    if (isNodeExcluded(node) || isNodeFocusExcluded(node)) {
+      if (node.visible !== true) node.visible = true;
+      continue;
+    }
+    const want = hideMode ? (ids.has(String(node.id)) && !isNodeDead(node)) : true;
+    if (node.visible !== want) {
+      node.visible = want;
+      if (want) shown += 1;
+      else hidden += 1;
+    }
+  }
+  if (hidden || shown) app.graph?.setDirtyCanvas(true, false);
+  // Ultra 需求4（2026-12-29）：组框跟着成员走——成员全看不见时组也从视图摘掉。
+  try { syncFocusGroups(); } catch (error) { console.warn(`[${EXTENSION_NAME}] 聚焦组同步失败`, error); }
+  return { hidden, shown };
+}
+
+/* ------------------------------------------------------------------ *
+ *  Ultra 需求4（2026-12-29）：聚焦模式 · 组框跟随
+ *
+ *  用户原话「注意里 相关组也要一起不显示在视图里」：组内节点全被隐藏
+ *  （或硬摘出图）时，组框也从 graph.groups 摘走；出现任何可见节点压着它
+ *  或取消聚焦时按原位置装回。序列化存 graph.extra，中途保存工作流也不丢。
+ *  组成员判定用几何重叠（bounds 里有可见节点），不依赖 grp._nodes——
+ *  硬摘把成员摘出图后 _nodes 会空，几何口径在软硬两种模式下语义一致。
+ * ------------------------------------------------------------------ */
+
+const FOCUS_GROUP_KEY = "wpsHiddenFocusGroups";
+
+function focusGroupSerialize(grp) {
+  try {
+    if (typeof grp.serialize === "function") return grp.serialize();
+  } catch (error) {
+    /* 落到手工快照 */
+  }
+  return {
+    id: grp.id,
+    title: grp.title,
+    font: grp.font,
+    font_size: grp.font_size,
+    color: grp.color,
+    bounds: Array.from(grp.bounds || [0, 0, 0, 0]),
+    flags: { ...(grp.flags || {}) },
+  };
+}
+
+/** 组的 bounds（含标题条）范围内是否还有可见节点压着 */
+function focusGroupHasVisibleMember(grp) {
+  const b = grp?.bounds;
+  if (!b || !(b[2] > 0) || !(b[3] > 0)) return false;
+  for (const node of getAllNodes()) {
+    if (!node || node.visible === false) continue;
+    const np = node.pos || [0, 0];
+    const ns = node.size || [0, 0];
+    if (np[0] < b[0] + b[2] && np[0] + ns[0] > b[0] && np[1] < b[1] + b[3] && np[1] + ns[1] > b[1])
+      return true;
+  }
+  return false;
+}
+
+/** 聚焦开/关时同步组框的摘与装（applyFocusVisibility / syncFocusHard 末尾调用） */
+function syncFocusGroups() {
+  const g = getGraph();
+  if (!g || !Array.isArray(g.groups)) return;
+  let extra = null;
+  try {
+    extra = g.extra = g.extra || {};
+  } catch (error) {
+    return;
+  }
+  const stash = Array.isArray(extra[FOCUS_GROUP_KEY]) ? extra[FOCUS_GROUP_KEY] : (extra[FOCUS_GROUP_KEY] = []);
+  const hide = config.focusHideUnused === true;
+  if (!hide && !stash.length) return;
+
+  const liveIds = new Set(g.groups.map((grp) => String(grp?.id)));
+
+  // 1) 装回：取消聚焦一律全装；聚焦开着时装回「现在有可见节点压着」的。
+  for (let i = stash.length - 1; i >= 0; i--) {
+    const item = stash[i];
+    if (!item || !item.data) continue;
+    let restored = null;
+    try {
+      if (typeof LiteGraph !== "undefined" && LiteGraph.LGraphGroup) {
+        restored = new LiteGraph.LGraphGroup();
+        if (typeof restored.configure === "function") restored.configure(item.data);
+        else Object.assign(restored, item.data);
+      } else {
+        restored = item.data; // 老前端：数据即组对象
+      }
+      restored.graph = g;
+    } catch (error) {
+      console.warn(`[${EXTENSION_NAME}] 组装回失败（id=${item.id}）`, error);
+      continue;
+    }
+    if (liveIds.has(String(restored?.id ?? item.id))) {
+      stash.splice(i, 1); // 图上已经有同 id 的组（比如从别的图载入），不重复插
+      continue;
+    }
+    if (hide && !focusGroupHasVisibleMember(restored)) continue; // 还没轮到它回来
+    stash.splice(i, 1);
+    g.groups.splice(Math.max(0, Math.min(item.index ?? g.groups.length, g.groups.length)), 0, restored);
+    liveIds.add(String(restored?.id ?? item.id));
+  }
+
+  // 2) 摘走：聚焦开着时，把「范围内没有任何可见节点」的组收进 extra。
+  if (hide) {
+    for (let i = g.groups.length - 1; i >= 0; i--) {
+      const grp = g.groups[i];
+      if (!grp) continue;
+      if (focusGroupHasVisibleMember(grp)) continue;
+      stash.push({ id: grp.id, index: i, data: focusGroupSerialize(grp) });
+      g.groups.splice(i, 1);
+    }
+  }
+  app.graph?.setDirtyCanvas(true, true);
+}
+
+/* ------------------------------------------------------------------ *
+ *  Ultra 需求2加强（2026-12-29）：聚焦模式 · 硬摘
+ *
+ *  勾上「彻底摘走」后，当前状态没用到的节点从图里整个摘走（复用停放 PARK）：
+ *  不画、不算、不参与出图 = 切断后面的数据流。数据存 graph.extra[PARK_KEY]
+ *  （owner="focus"），取消勾选 / 关聚焦 / 切到用得到它们的预设时逐字节比对装回，
+ *  连线、位置、属性一个不丢；控制器与「排除记录」的节点永不摘（沿用停放规矩）。
+ * ------------------------------------------------------------------ */
+
+function focusHardActive() {
+  // !== false：老配置里没有这个键的（存于 localStorage）一律按新的默认＝开。
+  return config.focusHideUnused === true && config.focusHardRemove !== false;
+}
+
+/** 按设置重算"摘谁、装谁"（勾切换 / 聚焦开关 / 套完预设后调用）。 */
+function syncFocusHard() {
+  if (!getGraph()) return;
+  if (focusHardActive()) {
+    const { ids, hasController } = collectActiveNodeIds();
+    // 画布上没有控制器时不许乱摘（没有"当前状态"可言，和纯隐藏同语义）
+    if (!hasController) return;
+    /*
+     * 一刀（2026-12-30）：硬摘必须和软隐藏用**同一套判据**。
+     * 软隐藏口径是 `ids.has(id) && !isNodeDead(node)`（:4224），硬摘原先只看
+     * ids.has(id) ⇒ 预设记着、但已被静音(NEVER)/旁路(BYPASS)的节点，软判据说该藏、
+     * 硬判据说该留 ⇒ 一个都不摘。而这版前端无视 node.visible（见 :1056 注释）⇒
+     * 屏幕上照画，组却按软判据收走了 = 用户原话「节点没有被和组一样一起隐藏」。
+     * 实测读数（X_WIDE_Qwen+image+2.1…分镜头生成_高清放大.json，Ctrl+F 进聚焦）：
+     *   BEFORE {"total":246,"cur":"8","presetNodes":246,"invisible":0,"groups":44,"parked":0}
+     *   AFTER  {"total":246,"invisible":201,"groups":10,"stash":34,"parked":0}
+     *   LOGS   ["聚焦硬摘：同步完成（9 ms），图里有 246 个节点","聚焦模式 开：隐藏 201，恢复 44"]
+     * ⇒ parked=0 与 隐藏201 同时出现，就是这两套判据打架的直接证据。
+     */
+    for (const node of getAllNodes()) {
+      if (!node || typeof node.id === "undefined") continue;
+      if (isNodeDead(node)) ids.delete(String(node.id));
+    }
+    const t0 = performance.now();
+    wpsQuietOn();
+    try {
+      wpsRestoreFor("focus", Array.from(ids)); // 先把当前状态要用的装回
+      wpsParkUntracked("focus", ids);          // 再把其余的全部摘走
+    } finally {
+      wpsQuietOff("聚焦硬摘");
+    }
+    app.graph?.setDirtyCanvas(true, true);
+    try { syncFocusGroups(); } catch (error) { console.warn(`[${EXTENSION_NAME}] 聚焦组同步失败`, error); }
+    console.log(
+      `[${EXTENSION_NAME}] 聚焦硬摘：同步完成（${Math.round(performance.now() - t0)} ms），图里有 ${getAllNodes().length} 个节点`
+    );
+  } else {
+    // 关：只装回聚焦摘走的（Console 内部开关 parkUntracked 的记录不归它管）
+    const store = getGraph()?.extra?.[PARK_KEY];
+    const mine = store && store.nodes
+      ? Object.keys(store.nodes).filter((id) => store.nodes[id]?.owner === "focus")
+      : [];
+    if (mine.length) wpsRestoreForQ("focus", mine);
+    try { syncFocusGroups(); } catch (error) { console.warn(`[${EXTENSION_NAME}] 聚焦组同步失败`, error); }
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -4117,7 +5139,7 @@ function buildMissingDialogBody(key, tokens) {
   `;
 }
 
-function fallbackMissingOverlay(key, tokens, onForget) {
+function fallbackMissingOverlay(key, tokens, onForget, onForgetAll) {
   const backdrop = document.createElement("div");
   backdrop.style.cssText =
     "position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:99999;display:flex;" +
@@ -4148,6 +5170,14 @@ function fallbackMissingOverlay(key, tokens, onForget) {
       backdrop.remove();
     })
   );
+  if (onForgetAll) {
+    bar.appendChild(
+      makeButton("清除所有红点", () => {
+        onForgetAll();
+        backdrop.remove();
+      })
+    );
+  }
   bar.appendChild(makeButton("关闭", () => backdrop.remove()));
 
   box.appendChild(bar);
@@ -4172,6 +5202,12 @@ async function showMissingNodesDialog(node, key) {
 
   const onForget = () => {
     forgetMissingNodes(k);
+    refreshPresetWidgets(node);
+  };
+
+  // Ultra 需求3：一键清除所有记录的红点（弹窗里多一个按钮，走同一套摘除逻辑）
+  const onForgetAll = () => {
+    forgetAllMissingNodes();
     refreshPresetWidgets(node);
   };
 
@@ -4215,6 +5251,12 @@ async function showMissingNodesDialog(node, key) {
           dialog.close();
         })
       );
+      bar.appendChild(
+        makeButton("清除所有红点", () => {
+          onForgetAll();
+          dialog.close();
+        })
+      );
       /*
        * 这里**故意**不再放一个「关闭 / Close」。
        *
@@ -4231,7 +5273,7 @@ async function showMissingNodesDialog(node, key) {
     }
   }
 
-  fallbackMissingOverlay(k, tokens, onForget);
+  fallbackMissingOverlay(k, tokens, onForget, onForgetAll);
 }/* ------------------------------------------------------------------ *
  *  快捷键：规范化、冲突检查、设置界面
  * ------------------------------------------------------------------ */
@@ -4249,6 +5291,7 @@ const KEY_CONFLICTS = {
   "win+d": { kind: "system", why: "Windows 显示桌面" },
   "alt+f4": { kind: "system", why: "Windows 关闭窗口" },
   "alt+tab": { kind: "system", why: "Windows 切换窗口" },
+  "alt+f": { kind: "risky", why: "曾被外部『清红点』类命令抢走过一轮；现已按用户要求还给聚焦模式（capture 抢先拦截）。设给别的键时留意外部命令干扰" },
   "ctrl+w": { kind: "system", why: "浏览器关闭标签页" },
   "ctrl+t": { kind: "system", why: "浏览器新建标签页" },
   "ctrl+n": { kind: "system", why: "浏览器新建窗口" },
@@ -4464,6 +5507,105 @@ function buildSettingsBody() {
     </p>
   </div>
 
+  <!-- Ultra 需求2：聚焦模式 —— 隐藏当前状态没用到的节点 -->
+  <div class="sec">
+    <h2>聚焦模式 / Focus</h2>
+    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+      <input type="checkbox" id="wps-focus-hide" style="width:auto;" />
+      <span><b>视图中隐藏当前状态下没被使用的节点</b></span>
+    </label>
+    <p class="hint" style="margin-top:6px;">
+      勾选后，切到哪个预设，视图里就<b>只留下这份预设用到的节点</b>（含开关自己），
+      其余暂时看不见——所有流放一起也不卡。这是<b>纯显示层</b>：
+      记录数据、旁路状态、连线一概不碰；取消勾选立刻全部还原。
+      被「排除记录」的节点不受影响，始终可见。
+    </p>
+    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:8px;">
+      <input type="checkbox" id="wps-focus-hard" style="width:auto;" />
+      <span><b>彻底摘走没用到的节点（更快，切回时原样装回）</b></span>
+    </label>
+    <p class="hint" style="margin-top:6px;">
+      在上面那条勾的基础上再狠一层：没用到的节点<b>从图里整个摘走</b>——不画、不算、
+      <b>不参与出图（切断后面的数据流）</b>。连线、位置、属性原样存进工作流文件，
+      取消勾选或切到用得到它们的预设时逐字节比对装回，一个不丢；
+      开关自己与被「排除记录」的节点永不摘走。
+    </p>
+    <p class="hint" style="margin-top:12px;">
+      快捷键：按一下开/关聚焦模式（和上面的勾同步）。
+    </p>
+    <input id="wps-focus-hotkey-input" type="text" readonly value="${escapeHtml(hotkeyLabel(config.focusHotkey))}" />
+    <div id="wps-focus-hotkey-status" class="status"></div>
+    <div class="btns">
+      <button id="wps-focus-hotkey-clear" class="comfy-btn">清除快捷键</button>
+      <button id="wps-focus-hotkey-reset" class="comfy-btn">恢复默认 (${escapeHtml(hotkeyLabel(CONFIG_DEFAULTS.focusHotkey))})</button>
+    </div>
+    <p class="hint" style="margin-top:12px;">
+      清除所有红点快捷键：按一下把所有记录里的缺失节点红点全部摘掉（和弹窗里
+      「清除所有红点」按钮同一套逻辑）。
+    </p>
+    <input id="wps-clearreds-hotkey-input" type="text" readonly value="${escapeHtml(hotkeyLabel(config.clearRedsHotkey))}" />
+    <div id="wps-clearreds-hotkey-status" class="status"></div>
+    <div class="btns">
+      <button id="wps-clearreds-hotkey-clear" class="comfy-btn">清除快捷键</button>
+      <button id="wps-clearreds-hotkey-reset" class="comfy-btn">恢复默认 (${escapeHtml(hotkeyLabel(CONFIG_DEFAULTS.clearRedsHotkey))})</button>
+    </div>
+  </div>
+
+  <!-- Ultra 需求4/5：快捷键行为 + 面板缩放勾选 -->
+  <div class="sec">
+    <h2>快捷键与面板 / Hotkeys &amp; Panel</h2>
+    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+      <input type="checkbox" id="wps-pager-hotkeys" style="width:auto;" />
+      <span><b>分页快捷键 Alt+1..9（跳到第 1..9 页）</b></span>
+    </label>
+    <p class="hint" style="margin-top:6px;">
+      需要先在下面「分页」里把每页数量设成大于 0 才有分页可跳。取消勾选 =
+      这组键完全不拦，Alt+数字留给别的插件或浏览器。
+    </p>
+    <div style="display:flex;align-items:center;gap:8px;margin-top:8px;">
+      <b>每页数量</b>
+      <input id="wps-page-roots" type="number" step="1" min="0" max="100" value="${config.pageRoots}" />
+      <span class="hint">条根模式（默认 ${CONFIG_DEFAULTS.pageRoots}；填 0 = 不分页，全部一次列全）</span>
+    </div>
+    <!-- Ultra 需求3：这块原先排在最底下（面板缩放之后），用户指着红线要它紧贴「每页数量」。 -->
+    <div style="margin-top:8px;">
+      <b>自定义跳页键</b>
+      <span style="display:inline-flex;align-items:center;gap:6px;margin-left:10px;">
+        第
+        <select id="wps-pagerkey-page" style="width:auto;">
+          ${[1,2,3,4,5,6,7,8,9].map((i) => `<option value="${i}">${i}</option>`).join("")}
+        </select>
+        页 →
+        <input id="wps-pagerkey-input" placeholder="点这里按新键" readonly style="width:140px;" />
+        <button type="button" id="wps-pagerkey-clear">清除本页</button>
+        <button type="button" id="wps-pagerkey-reset">恢复默认</button>
+      </span>
+      <p class="hint" style="margin-top:4px;">
+        默认是 Alt+1..9。点输入框后按下想要的组合键即绑定该页；被改绑的页，
+        它的旧默认键自动让位。同一组合键绑多页时，后设置的覆盖先前的并提示。
+      </p>
+      <p class="hint" id="wps-pagerkey-status" style="margin-top:2px;color:#e0a030;"></p>
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:8px;">
+      <input type="checkbox" id="wps-force-hotkeys" style="width:auto;" />
+      <span><b>强制使用本插件快捷键（掐掉同键的其他插件）</b></span>
+    </label>
+    <p class="hint" style="margin-top:6px;">
+      勾选后，命中上面任何快捷键时，除了拦住默认行为，还会<b>把同一个键上别的
+      插件注册的监听器一起掐掉</b>（曾被外部命令抢键的根治）。取消勾选 =
+      只拦默认行为，别的插件收到同样的键也照常动作。
+      <b>输入框例外不受影响</b>：在任何输入框里打字时，本插件一律放行不抢键。
+    </p>
+    <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:8px;">
+      <input type="checkbox" id="wps-panel-fixed" style="width:auto;" />
+      <span><b>画布拉远时面板保持大小（不跟着缩小）</b></span>
+    </label>
+    <p class="hint" style="margin-top:6px;">
+      勾选后，无论画布缩到多小，预设面板都保持正常大小、字始终看得清。
+      取消勾选 = 老行为：面板跟随画布缩放，最小缩到下面「缩放下限」。
+    </p>
+  </div>
+
   <!--
     排除记录。用户 m06692 要的功能，也是他自己描述的那个真实痛点：
     「我的编辑模型里面载入了 6 张图，然后我切过去到文生图的时候，他之前可能
@@ -4488,6 +5630,12 @@ function buildSettingsBody() {
     <p class="hint" style="margin-top:10px;">
       更快的办法：在画布上<b>选中节点 → 右键 → 🚫 排除记录</b>，
       一次可以选好几个一起排。
+    </p>
+    <p class="hint" style="margin-top:10px;">
+      <b>🔒 聚焦排除</b>：名单是另一份，管的是<b>聚焦模式</b>——被锁定的节点
+      在聚焦时<b>永远可见、永不被摘走</b>，哪怕当前预设没用到它。
+      入口同样两个：画布上<b>选中节点 → 右键 → 🔒 聚焦时总显示</b>；
+      或在上面「打开排除清单」里，每行的第二个开关 🔓/🔒。
     </p>
   </div>
 
@@ -4554,7 +5702,7 @@ function buildSettingsBody() {
   </div>
 
   <div class="ver">
-    X-WIDE Preset Switch Plus &nbsp;<b>v${escapeHtml(PLUGIN_VERSION)}</b><br>
+    X-WIDE Preset Switch Ultra &nbsp;<b>v${escapeHtml(PLUGIN_VERSION)} · ${RELEASE_DATE}</b><br>
     快捷键 ${escapeHtml(hotkeyLabel(config.hotkey))}${config.jumpHotkey ? ` · 跳转 ${escapeHtml(hotkeyLabel(config.jumpHotkey))}` : ""} · 基于 ${escapeHtml(ORIGINAL_AUTHOR.name)} 的作品升级 · GPL-3.0<br>
     设置保存在浏览器本地，所有工作流共用
   </div>
@@ -4721,6 +5869,299 @@ function wireSettingsDialog(dialog, onChanged) {
     imgNoAsk.onchange = () => {
       config.imageClearNoAsk = !!imgNoAsk.checked;
       saveConfig();
+      onChanged?.();
+    };
+  }
+
+  // Ultra 需求2：聚焦模式 —— 隐藏当前状态没用到的节点
+  const focusBox = root.querySelector("#wps-focus-hide");
+  if (focusBox) {
+    focusBox.checked = config.focusHideUnused === true;
+    focusBox.onchange = () => {
+      setFocusModeLocal(focusBox.checked);
+      onChanged?.();
+    };
+  }
+
+  // Ultra 需求2加强：聚焦硬摘 —— 没用到的节点整个摘走＋切断数据流
+  const focusHardBox = root.querySelector("#wps-focus-hard");
+  if (focusHardBox) {
+  focusHardBox.checked = config.focusHardRemove !== false;
+    focusHardBox.onchange = () => {
+      config.focusHardRemove = !!focusHardBox.checked;
+      saveConfig();
+      try { syncFocusHard(); } catch (error) { console.warn(`[${EXTENSION_NAME}] 聚焦硬摘失败`, error); }
+      onChanged?.();
+    };
+  }
+
+  /*
+   * Ultra 需求4/5：三个行为勾选。分页快捷键改动后要重装监听器才生效；
+   * forceHotkeys / panelFixedOnZoomOut 是每次按键/每帧读 config，存盘即可。
+   */
+  const pagerHotBox = root.querySelector("#wps-pager-hotkeys");
+  if (pagerHotBox) {
+    pagerHotBox.checked = config.pagerHotkeysEnabled !== false;
+    pagerHotBox.onchange = () => {
+      config.pagerHotkeysEnabled = !!pagerHotBox.checked;
+      saveConfig();
+      try { installPagerHotkeys(); } catch (error) { console.warn(`[${EXTENSION_NAME}] 分页快捷键重装失败`, error); }
+      onChanged?.();
+    };
+  }
+
+  const forceHotBox = root.querySelector("#wps-force-hotkeys");
+  if (forceHotBox) {
+    forceHotBox.checked = config.forceHotkeys !== false;
+    forceHotBox.onchange = () => {
+      config.forceHotkeys = !!forceHotBox.checked;
+      saveConfig();
+      onChanged?.();
+    };
+  }
+
+  const panelFixedBox = root.querySelector("#wps-panel-fixed");
+  /*
+   * 需求4：每页数量。以前设置页根本没有这个输入框（提示语却写着"在下面填"），
+   * 用户只能改 localStorage ⇒ 现在补上。改动即钳到 0~100 的整数、存盘、当场重画
+   * 浮层（页数立刻重算），并把当前页夹回合法范围，免得停在越界页看到空列表。
+   */
+  const pageRootsInput = root.querySelector("#wps-page-roots");
+  if (pageRootsInput) {
+    pageRootsInput.value = String(config.pageRoots);
+    pageRootsInput.onchange = () => {
+      const raw = Math.round(Number(pageRootsInput.value));
+      const n = Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : CONFIG_DEFAULTS.pageRoots;
+      config.pageRoots = n;
+      pageRootsInput.value = String(n);
+      saveConfig();
+      // 页数与当前页由 buildPanelModel 每次重画时夹回合法范围（见 :7356），这里只需触发重画。
+      try { app.graph?.setDirtyCanvas(true, true); } catch (error) {}
+      onChanged?.();
+    };
+  }
+
+  if (panelFixedBox) {
+    panelFixedBox.checked = config.panelFixedOnZoomOut !== false;
+    panelFixedBox.onchange = () => {
+      config.panelFixedOnZoomOut = !!panelFixedBox.checked;
+      saveConfig();
+      /* Ultra 需求5：当场把尺寸套上/还原，不等下一次缩放事件。 */
+      try { applyZoomCompensationAll(); } catch (error) {}
+      // 立刻重画一次浮层，勾完当场见效，不用等下一次缩放事件。
+      try { app.graph?.setDirtyCanvas(true, true); } catch (error) {}
+      onChanged?.();
+    };
+  }
+
+  /*
+   * 自定义跳页键（v0.14.0）：选页 → 点输入框按组合键 → 写入 config.pagerKeyMap。
+   * 冲突策略＝后设覆盖先设并提示（任务书不允许静默失效）。
+   */
+  const pagerKeyInput = root.querySelector("#wps-pagerkey-input");
+  const pagerKeyPage = root.querySelector("#wps-pagerkey-page");
+  const pagerKeyStatus = root.querySelector("#wps-pagerkey-status");
+  const paintPagerKeys = () => {
+    if (!pagerKeyInput) return;
+    const page = pagerKeyPage ? pagerKeyPage.value : "1";
+    pagerKeyInput.value = hotkeyLabel((config.pagerKeyMap || {})[page] || "");
+  };
+  if (pagerKeyPage) pagerKeyPage.onchange = paintPagerKeys;
+  paintPagerKeys();
+  if (pagerKeyInput) {
+    pagerKeyInput.addEventListener("keydown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const { combo, modifierOnly } = normalizeKeyEvent(event);
+      if (event.key === "Escape") { pagerKeyInput.blur(); return; }
+      if (modifierOnly || !combo) { pagerKeyInput.value = "按下组合键…"; return; }
+      const page = pagerKeyPage ? pagerKeyPage.value : "1";
+      if (!config.pagerKeyMap || typeof config.pagerKeyMap !== "object") config.pagerKeyMap = {};
+      const owner = Object.entries(config.pagerKeyMap).find(([p, c]) => c === combo && p !== page);
+      if (owner) {
+        if (pagerKeyStatus) {
+          pagerKeyStatus.style.color = LEVEL_COLOR.warn || "#d9a441";
+          pagerKeyStatus.textContent = `! ${combo} 原本绑在第 ${owner[0]} 页，已改到第 ${page} 页（原页回落默认 Alt+${owner[0]}）`;
+        }
+      } else if (pagerKeyStatus) {
+        pagerKeyStatus.style.color = LEVEL_COLOR.ok || "#7dc98a";
+        pagerKeyStatus.textContent = `✓ 第 ${page} 页已绑定 ${hotkeyLabel(combo)}`;
+      }
+      config.pagerKeyMap[page] = combo;
+      paintPagerKeys();
+      saveConfig();
+      try { installPagerHotkeys(); } catch (error) {}
+      onChanged?.();
+    });
+  }
+  const pagerKeyClear = root.querySelector("#wps-pagerkey-clear");
+  if (pagerKeyClear) {
+    pagerKeyClear.onclick = () => {
+      const page = pagerKeyPage ? pagerKeyPage.value : "1";
+      delete (config.pagerKeyMap || {})[page];
+      if (pagerKeyStatus) { pagerKeyStatus.style.color = "#8b9199"; pagerKeyStatus.textContent = `第 ${page} 页已恢复默认 Alt+${page}`; }
+      paintPagerKeys();
+      saveConfig();
+      try { installPagerHotkeys(); } catch (error) {}
+      onChanged?.();
+    };
+  }
+  const pagerKeyReset = root.querySelector("#wps-pagerkey-reset");
+  if (pagerKeyReset) {
+    pagerKeyReset.onclick = () => {
+      config.pagerKeyMap = {};
+      if (pagerKeyStatus) { pagerKeyStatus.style.color = "#8b9199"; pagerKeyStatus.textContent = "全部恢复默认 Alt+1..9"; }
+      paintPagerKeys();
+      saveConfig();
+      try { installPagerHotkeys(); } catch (error) {}
+      onChanged?.();
+    };
+  }
+
+  /*
+   * 聚焦模式快捷键。结构照抄跳转键：录入 / 清除 / 恢复默认三个处理器，
+   * 冲突提示独立一行（和主键、跳转键各自比）。
+   */
+  const focusHotInput = root.querySelector("#wps-focus-hotkey-input");
+  const focusHotStatus = root.querySelector("#wps-focus-hotkey-status");
+
+  const paintFocusHotStatus = (combo) => {
+    if (!focusHotStatus) return;
+    // 四键互斥（2026-12-29 加了清红点键后扩第三项比对）
+    if (
+      combo &&
+      (combo === config.hotkey ||
+        combo === config.jumpHotkey ||
+        combo === config.clearRedsHotkey)
+    ) {
+      focusHotStatus.style.color = LEVEL_COLOR.warn || "#d9a441";
+      focusHotStatus.textContent = "! 和别的快捷键一样了，两个键会互相抢";
+      return;
+    }
+    const { level, text } = conflictMessage(combo);
+    focusHotStatus.style.color = LEVEL_COLOR[level] || "#8b9199";
+    focusHotStatus.textContent = (level === "ok" ? "✓ " : level === "warn" ? "! " : "✕ ") + text;
+  };
+
+  if (focusHotInput) focusHotInput.value = hotkeyLabel(config.focusHotkey);
+  paintFocusHotStatus(config.focusHotkey);
+
+  if (focusHotInput) {
+    focusHotInput.addEventListener("keydown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+
+      const { combo, modifierOnly } = normalizeKeyEvent(event);
+
+      if (event.key === "Escape") {
+        focusHotInput.blur();
+        return;
+      }
+      if (modifierOnly || !combo) {
+        focusHotInput.value = "按下组合键…";
+        return;
+      }
+
+      config.focusHotkey = combo;
+      focusHotInput.value = hotkeyLabel(combo);
+      paintFocusHotStatus(combo);
+      saveConfig();
+      installFocusHotkey();
+      onChanged?.();
+    });
+  }
+
+  const focusHotClear = root.querySelector("#wps-focus-hotkey-clear");
+  if (focusHotClear) {
+    focusHotClear.onclick = () => {
+      config.focusHotkey = "";
+      if (focusHotInput) focusHotInput.value = hotkeyLabel("");
+      paintFocusHotStatus("");
+      saveConfig();
+      installFocusHotkey();
+      onChanged?.();
+    };
+  }
+
+  const focusHotReset = root.querySelector("#wps-focus-hotkey-reset");
+  if (focusHotReset) {
+    focusHotReset.onclick = () => {
+      config.focusHotkey = CONFIG_DEFAULTS.focusHotkey;
+      if (focusHotInput) focusHotInput.value = hotkeyLabel(config.focusHotkey);
+      paintFocusHotStatus(config.focusHotkey);
+      saveConfig();
+      installFocusHotkey();
+      onChanged?.();
+    };
+  }
+
+  /*
+   * 清除所有红点快捷键（Ultra 需求3加强，2026-12-29）：结构照抄聚焦键，
+   * 冲突提示要和主键、跳转键、聚焦键三个都比。
+   */
+  const clearHotInput = root.querySelector("#wps-clearreds-hotkey-input");
+  const clearHotStatus = root.querySelector("#wps-clearreds-hotkey-status");
+
+  const paintClearHotStatus = (combo) => {
+    if (!clearHotStatus) return;
+    if (combo && (combo === config.hotkey || combo === config.jumpHotkey || combo === config.focusHotkey)) {
+      clearHotStatus.style.color = LEVEL_COLOR.warn || "#d9a441";
+      clearHotStatus.textContent = "! 和别的快捷键一样了，两个键会互相抢";
+      return;
+    }
+    const { level, text } = conflictMessage(combo);
+    clearHotStatus.style.color = LEVEL_COLOR[level] || "#8b9199";
+    clearHotStatus.textContent = (level === "ok" ? "✓ " : level === "warn" ? "! " : "✕ ") + text;
+  };
+
+  if (clearHotInput) clearHotInput.value = hotkeyLabel(config.clearRedsHotkey);
+  paintClearHotStatus(config.clearRedsHotkey);
+
+  if (clearHotInput) {
+    clearHotInput.addEventListener("keydown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+
+      const { combo, modifierOnly } = normalizeKeyEvent(event);
+
+      if (event.key === "Escape") {
+        clearHotInput.blur();
+        return;
+      }
+      if (modifierOnly || !combo) {
+        clearHotInput.value = "按下组合键…";
+        return;
+      }
+
+      config.clearRedsHotkey = combo;
+      clearHotInput.value = hotkeyLabel(combo);
+      paintClearHotStatus(combo);
+      saveConfig();
+      installClearRedsHotkey();
+      onChanged?.();
+    });
+  }
+
+  const clearHotClear = root.querySelector("#wps-clearreds-hotkey-clear");
+  if (clearHotClear) {
+    clearHotClear.onclick = () => {
+      config.clearRedsHotkey = "";
+      if (clearHotInput) clearHotInput.value = hotkeyLabel("");
+      paintClearHotStatus("");
+      saveConfig();
+      installClearRedsHotkey();
+      onChanged?.();
+    };
+  }
+
+  const clearHotReset = root.querySelector("#wps-clearreds-hotkey-reset");
+  if (clearHotReset) {
+    clearHotReset.onclick = () => {
+      config.clearRedsHotkey = CONFIG_DEFAULTS.clearRedsHotkey;
+      if (clearHotInput) clearHotInput.value = hotkeyLabel(config.clearRedsHotkey);
+      paintClearHotStatus(config.clearRedsHotkey);
+      saveConfig();
+      installClearRedsHotkey();
       onChanged?.();
     };
   }
@@ -5108,7 +6549,7 @@ function buildModalShell(titleText, { closeLabel = "关闭 / Close", onClose = n
 }
 
 function buildSettingsWindow() {
-  const dialog = buildModalShell(`X-WIDE Preset Switch Plus  v${PLUGIN_VERSION}`, {
+  const dialog = buildModalShell(`X-WIDE Preset Switch Ultra  v${PLUGIN_VERSION} · ${RELEASE_DATE}`, {
     onClose: () => closeSettingsDialog(),
   });
   uiLogEvent("settings+", "设置窗口挂到 body");
@@ -5157,6 +6598,49 @@ let exclusionWindow = null;
 let exclusionFilterText = "";
 let exclusionOnlyExcluded = false;
 
+/*
+ * Ultra 需求2：视图分类。用户原话「过滤还是只有一个」——原先只有「只看被排除的」
+ * 一个勾，切不出「哪些是聚焦锁定的」。这里加一档分段切换，至少三选：
+ *   all      全部节点
+ *   focus    聚焦锁定（聚焦模式下永不藏/永不摘走）的那批
+ *   excluded 已排除记录的这批
+ * 硬线：切分类**只改视图、绝不写数据**——filterExclusionNodes 是纯函数，
+ * 不碰 isNodeExcluded / isNodeFocusExcluded 背后的任何集合。
+ */
+const EXCLUSION_CATEGORIES = ["all", "focus", "excluded"];
+let exclusionCategory = "all";
+
+/**
+ * 纯过滤：按分类 + 搜索词 + 「只看被排除的」把候选节点收窄成要显示的那批。
+ * 不修改入参、不改任何全局状态，返回新数组，方便单测直接喂节点。
+ */
+function filterExclusionNodes(nodes, opts = {}) {
+  const category = EXCLUSION_CATEGORIES.includes(opts.category) ? opts.category : "all";
+  const needle = String(opts.needle || "").trim().toLowerCase();
+  const onlyExcluded = Boolean(opts.onlyExcluded);
+  return (Array.isArray(nodes) ? nodes : []).filter((node) => {
+    if (!node) return false;
+    if (category === "focus" && !isNodeFocusExcluded(node)) return false;
+    if (category === "excluded" && !isNodeExcluded(node)) return false;
+    // 「只看被排除的」勾与分类叠加：勾了就再收一刀（与历史行为一致）。
+    if (onlyExcluded && !isNodeExcluded(node)) return false;
+    if (!needle) return true;
+    const hay = `${node.title || ""} ${node.type || ""} ${numericNodeId(node)}`.toLowerCase();
+    return hay.includes(needle);
+  });
+}
+
+/** 当前分类读数（测试/调试用，只读）。 */
+function getExclusionCategory() {
+  return exclusionCategory;
+}
+
+/** 切分类：只改视图状态，返回归一化后的分类名。 */
+function setExclusionCategory(cat) {
+  exclusionCategory = EXCLUSION_CATEGORIES.includes(cat) ? cat : "all";
+  return exclusionCategory;
+}
+
 function closeExclusionDialog() {
   const dialog = exclusionWindow;
   exclusionWindow = null;
@@ -5193,6 +6677,24 @@ function buildExclusionRow(node) {
     refreshExclusionList();
   };
 
+  // Ultra 需求6：同一行第二个开关 = 聚焦排除（聚焦时永不藏/永不摘走）
+  const focusLocked = isNodeFocusExcluded(node);
+  const lockBtn = document.createElement("button");
+  lockBtn.type = "button";
+  lockBtn.className = focusLocked ? "wps-ex-toggle is-on" : "wps-ex-toggle is-off";
+  lockBtn.textContent = focusLocked ? "🔒 锁定" : "🔓 聚焦";
+  lockBtn.title = focusLocked
+    ? "聚焦模式下这个节点始终可见；点一下取消锁定"
+    : "点一下让它在聚焦模式下也始终可见（不被藏、不被摘走）";
+  lockBtn.onclick = () => {
+    if (setNodeFocusExcluded(node, !isNodeFocusExcluded(node))) {
+      try { applyFocusVisibility(); } catch (error) {}
+      try { syncFocusHard(); } catch (error) {}
+      app.graph?.setDirtyCanvas(true, true);
+    }
+    refreshExclusionList();
+  };
+
   const name = document.createElement("span");
   name.className = "wps-ex-name";
   name.textContent = String(node?.title || node?.type || `#${id}`);
@@ -5206,6 +6708,7 @@ function buildExclusionRow(node) {
   tag.textContent = id === null ? "" : `#${id}`;
 
   row.appendChild(toggle);
+  row.appendChild(lockBtn);
   row.appendChild(name);
   row.appendChild(type);
   row.appendChild(tag);
@@ -5217,19 +6720,18 @@ function refreshExclusionList() {
   const summary = exclusionWindow?.element?.querySelector?.("#wps-ex-summary");
   if (!list) return;
 
-  const needle = exclusionFilterText.trim().toLowerCase();
   const all = getAllNodes()
     .filter((node) => node && numericNodeId(node) !== null)
     .filter((node) => node.type !== TARGET_NODE_NAME)
     .sort((a, b) => Number(numericNodeId(a)) - Number(numericNodeId(b)));
 
   const excludedCount = all.filter((node) => isNodeExcluded(node)).length;
+  const focusCount = all.filter((node) => isNodeFocusExcluded(node)).length;
 
-  const shown = all.filter((node) => {
-    if (exclusionOnlyExcluded && !isNodeExcluded(node)) return false;
-    if (!needle) return true;
-    const hay = `${node.title || ""} ${node.type || ""} ${numericNodeId(node)}`.toLowerCase();
-    return hay.includes(needle);
+  const shown = filterExclusionNodes(all, {
+    category: exclusionCategory,
+    needle: exclusionFilterText,
+    onlyExcluded: exclusionOnlyExcluded,
   });
 
   // 清空列表。用 while + firstChild 而不是 innerHTML，测试桩只实现了前者。
@@ -5247,7 +6749,9 @@ function refreshExclusionList() {
   }
 
   if (summary) {
-    summary.textContent = `已排除 ${excludedCount} 个 / 共 ${all.length} 个节点`;
+    const catLabel = { all: "全部", focus: "聚焦锁定", excluded: "已排除" }[exclusionCategory] || "全部";
+    summary.textContent =
+      `${catLabel}：显示 ${shown.length} 个 ｜ 已排除 ${excludedCount} 个 ｜ 聚焦锁定 ${focusCount} 个 ｜ 共 ${all.length} 个节点`;
   }
 }
 
@@ -5304,6 +6808,39 @@ function showExclusionDialog() {
       console.log(`[${EXTENSION_NAME}] 排除了的 ${removed} 个节点已全部恢复记录`);
     };
 
+    // Ultra 需求2：分段分类切换器（全部 / 聚焦锁定 / 已排除）。切它只换视图，不动数据。
+    const cats = document.createElement("div");
+    cats.className = "wps-ex-cats";
+    cats.id = "wps-ex-cats";
+    const catDefs = [
+      ["all", "全部"],
+      ["focus", "聚焦锁定"],
+      ["excluded", "已排除"],
+    ];
+    for (const [key, label] of catDefs) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "wps-ex-cat";
+      btn.dataset.cat = key;
+      btn.textContent = label;
+      btn.title =
+        key === "focus"
+          ? "只看聚焦模式下永不隐藏/永不摘走的节点"
+          : key === "excluded"
+            ? "只看已排除记录的节点"
+            : "看画布上所有可被操作的节点";
+      if (key === exclusionCategory) {
+        btn.dataset.active = "1";
+        btn.textContent = `▸ ${label}`;
+      }
+      btn.onclick = () => {
+        setExclusionCategory(key);
+        refreshExclusionList();
+      };
+      cats.appendChild(btn);
+    }
+
+    head.appendChild(cats);
     head.appendChild(search);
     head.appendChild(only);
     head.appendChild(clear);
@@ -5439,6 +6976,99 @@ function isTypingTarget(target) {
   return !!target.isContentEditable;
 }
 
+/*
+ * 【强制快捷键：抢在别的插件之前】（Ultra 需求4 补刀，2026-12-31）
+ *
+ * 原来的写法把 stopImmediatePropagation() 写在各自 handler 里，而注册发生在
+ * setup 阶段（L11700 附近）。window + capture 下**同目标同阶段的监听器按注册
+ * 顺序执行**：rgthree / xzg_shortcuts / Anomalous 那批插件只要比我们早注册一行，
+ * 它们就先跑完了，我们后面这句 stopImmediatePropagation 一句都掐不动 ——
+ * 这就是「勾了强制却没生效」的真因（勾选值本身读得到，config.forceHotkeys
+ * 默认 true @CONFIG_DEFAULTS，UI change 也写进去了）。
+ *
+ * 所以这里在**模块求值的第一时间**再挂一个总闸：它比任何扩展的 setup 都早，
+ * 命中本插件的键就当场 preventDefault + stopPropagation + stopImmediatePropagation，
+ * 然后自己把动作做掉；下面那些常规 handler 看到这一帧已被认领就跳过。
+ * 每次按键现读 config：取消勾选＝闸不拦（别的插件恢复），分页总开关关掉＝整闸放行。
+ */
+let forceGateClaim = "";
+
+/** 同一次按键的指纹：总闸认领后，后面那些 handler 据此跳过第二遍。 */
+function forceGateStamp(event, combo) {
+  return String(combo) + "@" + event.timeStamp;
+}
+
+function forceHotkeyGate(event) {
+  if (!config.forceHotkeys) return; // 没勾强制：完全不抢，别的插件照旧
+
+  const { combo } = normalizeKeyEvent(event);
+  if (!combo) return;
+
+  const typing = isTypingTarget(event.target); // 输入框例外：打字优先
+  const hasAlt = combo.split("+").includes("alt");
+
+  let action = null;
+
+  /* 主键 / 跳转键：输入框里一律放行（沿用这两个 handler 的原口径） */
+  if (!typing) {
+    if (config.hotkey && combo === config.hotkey) action = runHotkeyAction;
+    else if (config.jumpHotkey && combo === config.jumpHotkey) action = jumpToPresetNode;
+  }
+  /* 聚焦键 / 清红点键：带 Alt 的组合键在输入框里照拦（沿用既有加固口径） */
+  if (!action && (!typing || hasAlt)) {
+    if (config.focusHotkey && combo === config.focusHotkey) {
+      action = () => setFocusModeLocal(!config.focusHideUnused);
+    } else if (config.clearRedsHotkey && combo === config.clearRedsHotkey) {
+      action = () => {
+        if (!forgetAllMissingNodes()) console.log(`[${EXTENSION_NAME}] 没有可清的红点`);
+      };
+    }
+  }
+  /* 分页键：总开关关掉＝一概不抢；抢之前把 handler 原有的三道不响应条件照抄，
+   * 免得超页数/没主节点时把键吞掉（那时该留给浏览器） */
+  if (!action && !typing && config.pagerHotkeysEnabled !== false) {
+    const wanted = pagerPageForCombo(combo);
+    if (wanted !== null) {
+      const target = primaryPresetNode();
+      if (target) {
+        /*
+         * 【Alt+1..9 整族一律先吞掉】（2026-12-31 用户原话「用alt+4时这个是别插件的快捷键冲突了」
+         * ＋「后面到9都不能出错」）：
+         * 原来这里有两道提前 return——①「不在该页才认领」：人已站在第 3 页再按 Alt+3，
+         * preventDefault/stopImmediatePropagation 一行都不跑；②「超出总页数不响应」：
+         * 9 条预设每页 5 只有 3 页，于是 Alt+4..9 六颗键整族漏给别的插件。
+         * 现在只要这颗键属于本插件的分页键族，就先掐断传播；
+         * 同页 / 超出页数 ⇒ 什么都不做（不误跳、也不让别人拿到）。
+         */
+        action = () => {
+          if (wanted >= pagerTotalPages(listRootKeys().length)) return; // 没有这一页：吞键不动
+          if (!setNodePage(target, wanted)) return; // 已在该页：吞键不动
+          refreshPresetWidgets(target);
+          app.graph?.setDirtyCanvas(true, true);
+        };
+      }
+    }
+  }
+  if (!action) return;
+
+  event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation?.();
+  forceGateClaim = forceGateStamp(event, combo);
+  try {
+    action();
+  } catch (error) {
+    console.warn(`[${EXTENSION_NAME}] 强制快捷键执行失败`, error);
+  }
+}
+
+globalThis.addEventListener?.("keydown", forceHotkeyGate, true);
+
+/** 这一帧是否已被总闸认领（认领了下面的 handler 就别再执行第二遍）。 */
+function forceGateOwns(event, combo) {
+  return forceGateClaim === forceGateStamp(event, combo);
+}
+
 function installHotkey() {
   if (hotkeyHandler) {
     globalThis.removeEventListener?.("keydown", hotkeyHandler, true);
@@ -5454,8 +7084,10 @@ function installHotkey() {
     const { combo } = normalizeKeyEvent(event);
     if (combo !== config.hotkey) return;
 
+    if (forceGateOwns(event, combo)) return; // 总闸已抢先做过，别做两遍
     event.preventDefault();
     event.stopPropagation();
+    if (config.forceHotkeys) event.stopImmediatePropagation?.(); // Ultra 需求4：强制模式掐掉同键其他插件
     runHotkeyAction();
   };
 
@@ -5492,12 +7124,193 @@ function installJumpHotkey() {
     const { combo } = normalizeKeyEvent(event);
     if (combo !== config.jumpHotkey) return;
 
+    if (forceGateOwns(event, combo)) return; // 总闸已抢先做过，别做两遍
     event.preventDefault();
     event.stopPropagation();
+    if (config.forceHotkeys) event.stopImmediatePropagation?.(); // Ultra 需求4：强制模式掐掉同键其他插件
     jumpToPresetNode();
   };
 
   globalThis.addEventListener?.("keydown", jumpHotkeyHandler, true);
+}
+
+/*
+ * 聚焦模式的统一开关：勾选框和快捷键都走这一个函数，行为不会分叉。
+ * 设置面板恰好开着时顺手把勾同步上（面板不在 DOM 里就跳过）。
+ */
+function setFocusModeLocal(on) {
+  config.focusHideUnused = !!on;
+  saveConfig();
+  /*
+   * 【首次开聚焦必错修复·轻量版】（2026-12-31 用户拍板）
+   * 开聚焦瞬间若画布与「当前记录」不同步（草稿 index 旧 / 画布被手改），
+   * 硬摘按记录并集算"谁没用"会把实际在用的节点摘走 → 第一次必错。
+   * 这里内置用户的补救动作：**只把当前记录里的节点装回＋套用参数**，
+   * 绝不做停放/摘走（不新增 owner 记录，与后续切换恢复零冲突），
+   * 摘谁仍交给紧随其后的 syncFocusHard（原有语义原样）。仅 on=true 生效。
+   */
+  if (config.focusHideUnused) {
+    try {
+      for (const node of getAllNodes()) {
+        if (node?.type !== TARGET_NODE_NAME) continue;
+        const key = currentKeyOfNode(node);
+        const preset = ensureStore()?.presets?.[key];
+        if (!preset) continue;
+        const trackedIds = Object.keys(preset.nodes || {});
+        if (parkEnabled() && trackedIds.length) wpsRestoreForQ(key, trackedIds);
+        for (const id of trackedIds) {
+          const target = app.graph?.getNodeById?.(Number(id));
+          if (target) applyStateToNode(target, preset.nodes[id]);
+        }
+      }
+    } catch (error) {
+      console.warn(`[${EXTENSION_NAME}] 开聚焦前对齐记录失败（按现状继续）`, error);
+    }
+  }
+  const r = applyFocusVisibility();
+  // Ultra 需求2加强：聚焦关了就不该再有摘走的节点；开着且勾了硬摘则立刻按当前状态摘
+  try { syncFocusHard(); } catch (error) { console.warn(`[${EXTENSION_NAME}] 聚焦硬摘同步失败`, error); }
+  console.log(
+    `[${EXTENSION_NAME}] 聚焦模式 ${config.focusHideUnused ? "开" : "关"}：隐藏 ${r.hidden}，恢复 ${r.shown}`
+  );
+  try {
+    const box = document.querySelector("#wps-focus-hide");
+    if (box) box.checked = config.focusHideUnused;
+  } catch (error) {
+    /* 面板没开着，不用管 */
+  }
+}
+
+/*
+ * 聚焦快捷键监听器。同跳转键的理由单独一个：清空任一键互不影响。
+ */
+let focusHotkeyHandler = null;
+
+function installFocusHotkey() {
+  if (focusHotkeyHandler) {
+    globalThis.removeEventListener?.("keydown", focusHotkeyHandler, true);
+    focusHotkeyHandler = null;
+  }
+
+  if (!config.focusHotkey) return;
+
+  focusHotkeyHandler = (event) => {
+    const { combo } = normalizeKeyEvent(event);
+    if (combo !== config.focusHotkey) return;
+
+    /*
+     * 加固（2026-12-29）：以前焦点一进输入框整个监听器就放行，结果用户的
+     * alt+f 在输入框里只剩外部命令生效（清红点案）。带 Alt 的组合键几乎
+     * 不可能出现在正常打字里，命中了就照样拦；裸键或不含 Alt 的组合
+     * （比如用户自己设成 f 或 ctrl+…）仍在输入框放行，不打扰打字。
+     */
+    if (isTypingTarget(event.target) && !combo.split("+").includes("alt")) return;
+
+    if (forceGateOwns(event, combo)) return; // 总闸已抢先做过，别做两遍
+    event.preventDefault();
+    event.stopPropagation();
+    if (config.forceHotkeys) event.stopImmediatePropagation?.(); // Ultra 需求4：强制模式掐掉同键其他插件
+    setFocusModeLocal(!config.focusHideUnused);
+  };
+
+  globalThis.addEventListener?.("keydown", focusHotkeyHandler, true);
+}
+
+/*
+ * 清除所有红点快捷键监听器（Ultra 需求3加强，2026-12-29）。
+ * 用户原话「把红点"全取消"Alt+F 改成 Alt+D」——命中调 forgetAllMissingNodes()，
+ * 和弹窗里「清除所有红点」按钮同一套摘除逻辑。同样 capture 抢先拦截、
+ * 输入框里带 Alt 照拦（沿用聚焦键的加固口径）。
+ */
+let clearRedsHotkeyHandler = null;
+
+function installClearRedsHotkey() {
+  if (clearRedsHotkeyHandler) {
+    globalThis.removeEventListener?.("keydown", clearRedsHotkeyHandler, true);
+    clearRedsHotkeyHandler = null;
+  }
+
+  if (!config.clearRedsHotkey) return;
+
+  clearRedsHotkeyHandler = (event) => {
+    const { combo } = normalizeKeyEvent(event);
+    if (combo !== config.clearRedsHotkey) return;
+
+    if (isTypingTarget(event.target) && !combo.split("+").includes("alt")) return;
+
+    if (forceGateOwns(event, combo)) return; // 总闸已抢先做过，别做两遍
+    event.preventDefault();
+    event.stopPropagation();
+    if (config.forceHotkeys) event.stopImmediatePropagation?.(); // Ultra 需求4：强制模式掐掉同键其他插件
+    if (!forgetAllMissingNodes()) {
+      console.log(`[${EXTENSION_NAME}] 没有可清的红点`);
+    }
+  };
+
+  globalThis.addEventListener?.("keydown", clearRedsHotkeyHandler, true);
+}
+
+/*
+ * 分页快捷键：Alt+1..9 → 主节点跳到第 1..9 页。
+ *
+ * 单独一个监听器（同跳转键的理由）：这组键永远启用（只要 pageRoots>0），
+ * 不进用户可改的两键系统，也不进冲突检查表——alt+数字不在 ComfyUI 占用里，
+ * 但浏览器可能拿它切标签页，所以命中后必须 preventDefault + stopPropagation。
+ */
+let pagerHotkeyHandler = null;
+
+/**
+ * 一个 combo 对应跳第几页（0 起算），不相关返回 null。
+ * v0.14.0 自定义快捷键：先查用户自定义表 pagerKeyMap（{"1":"alt+1",...}），
+ * 没命中再回退默认 Alt+1..9。自定义优先 = 用户把某页改走后，旧默认键让位。
+ */
+function pagerPageForCombo(combo) {
+  if (!combo) return null;
+  const map = config.pagerKeyMap || {};
+  for (const [pageStr, c] of Object.entries(map)) {
+    if (c === combo) {
+      const p = Number(pageStr) - 1;
+      if (Number.isInteger(p) && p >= 0 && p <= 8) return p;
+    }
+  }
+  const m = /^alt\+([1-9])$/.exec(combo);
+  if (!m) return null;
+  // 该页已被用户改绑 ⇒ 旧默认键让位（任务书「自定义后旧键不误触」）
+  if (Object.prototype.hasOwnProperty.call(map, m[1])) return null;
+  return Number(m[1]) - 1;
+}
+
+function installPagerHotkeys() {
+  if (pagerHotkeyHandler) {
+    globalThis.removeEventListener?.("keydown", pagerHotkeyHandler, true);
+    pagerHotkeyHandler = null;
+  }
+  // v0.14.1：不再拿 pageRoots 当总闸——只要勾选了「分页快捷键」就注册，
+  // 超出总页数的键在 handler 里自然不响应（下面 wanted >= pagerTotalPages）。
+  if (!config.pagerHotkeysEnabled) return; // Ultra 需求4：设置页可关
+
+  pagerHotkeyHandler = (event) => {
+    if (isTypingTarget(event.target)) return;
+    const { combo } = normalizeKeyEvent(event);
+    const wanted = pagerPageForCombo(combo); // v0.14.0：自定义表优先，回退默认 Alt+1..9
+    if (wanted === null) return;
+
+    const target = primaryPresetNode();
+    if (!target) return; // 没有主节点时不抢键，留给浏览器
+
+    if (wanted >= pagerTotalPages(listRootKeys().length)) return; // 超出总页数不响应
+    if ((target.__wpsPage || 0) === wanted) return;
+
+    if (forceGateOwns(event, combo)) return; // 总闸已抢先做过，别做两遍
+    event.preventDefault();
+    event.stopPropagation();
+    if (config.forceHotkeys) event.stopImmediatePropagation?.(); // 强制模式：掐掉同键的其他插件
+    setNodePage(target, wanted);
+    refreshPresetWidgets(target);
+    app.graph?.setDirtyCanvas(true, true);
+  };
+
+  globalThis.addEventListener?.("keydown", pagerHotkeyHandler, true);
 }
 
 /** 快捷键的总开关：在鼠标位置弹出/收起面板 */
@@ -5844,6 +7657,58 @@ function runHotkeyAction() {
  *  面板绘制
  * ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ *
+ *  分页（需求4）：根模式按 config.pageRoots 分组，子模式跟着父项走。
+ * ------------------------------------------------------------------ */
+
+/**
+ * 总页数：恒为 9（对应 Alt+1..9）。pageRoots=0（关掉分页）时恒为 1。
+ * 用户拍板（2026-12-31 原话「你可以1-9切过去都是空白页，里面空的也行，记了两条参数也行，
+ * 不要穿上每页上限值了，每页都是无限的」）：
+ * 页数不再跟数据量挂钩——第 1 页装 pageRoots 条，溢出的【全部归第 2 页（不封顶）】，
+ * 第 3~9 页是空白备用页，随时可以跳进去、也可以往里记新预设。
+ */
+const PAGER_PAGE_SLOTS = 9;
+
+function pagerTotalPages(rootCount) {
+  const size = config.pageRoots || 0;
+  if (!size) return 1;
+  return PAGER_PAGE_SLOTS;
+}
+
+/** 第 index 条根模式落在哪一页（0 起算）：首页满 ⇒ 之后全在第 2 页 */
+function pageIndexAt(index, size) {
+  if (!size) return 0;
+  return index < size ? 0 : 1;
+}
+
+/** 某一页要显示的根模式：第 0 页＝前 size 条；其余页＝溢出区（第 1 页无限长，第 2 页起留空备用） */
+function pagerSliceRoots(allRoots, page, size) {
+  if (!size) return allRoots;
+  if (page === 0) return allRoots.slice(0, size);
+  // 溢出条目全部排在第 1 页；page>=2 是空白备用页
+  return page === 1 ? allRoots.slice(size) : [];
+}
+
+/** 某个 key 所在页（0 起算） */
+function pageOfKey(key) {
+  const size = config.pageRoots || 0;
+  if (!size) return 0;
+  const i = listRootKeys().indexOf(rootKeyOf(key));
+  if (i < 0) return 0;
+  return pageIndexAt(i, size);
+}
+
+/** 切页（自动钳位）。返回是否真的变了 */
+function setNodePage(node, page) {
+  const total = pagerTotalPages(listRootKeys().length);
+  const next = Math.min(total - 1, Math.max(0, Math.floor(Number(page) || 0)));
+  const cur = node.__wpsPage || 0;
+  if (next === cur) return false;
+  node.__wpsPage = next;
+  return true;
+}
+
 function buildPanelModel(node) {
   const activeKey = currentKeyOfNode(node);
   const activeRoot = rootKeyOf(activeKey);
@@ -5852,7 +7717,28 @@ function buildPanelModel(node) {
   const rows = [];
   let index = 0;
 
-  for (const rootKey of listRootKeys()) {
+  /*
+   * 分页切片：
+   * - 生效预设变了 → 自动翻到它所在的那一页（新增/切换后不用手找）。
+   * - 手动翻页不改 activeKey，所以停在别的页看不会被"拉回去"。
+   * - 页数变少（删了预设）时钳位，防止停在空白页。
+   */
+  const allRoots = listRootKeys();
+  const totalPages = pagerTotalPages(allRoots.length);
+  /*
+   * 【不再自动跳页】（2026-12-31 用户原话「做任何操作总会切回第一页这不对」）：
+   * 原来只要生效预设一变（记录/切换/新增都算），就把面板翻到它所在页。
+   * 新语义下生效预设恒落在第 1~2 页，于是人站在第 3~9 页做任何操作都被拽回前面。
+   * 现在页码只由你自己控制（Alt+1..9 / ◀▶ / 自定义跳页键），面板不抢。
+   */
+  node.__wpsLastActiveKey = activeKey;
+  let page = Math.min(totalPages - 1, Math.max(0, node.__wpsPage || 0));
+  node.__wpsPage = page;
+  const pageSize = config.pageRoots || 0;
+  const roots =
+    pageSize && totalPages > 1 ? pagerSliceRoots(allRoots, page, pageSize) : allRoots;
+
+  for (const rootKey of roots) {
     const children = listChildKeys(rootKey);
     const isActiveRoot = rootKey === activeRoot;
     // 展开状态按"每一条预设各自记"，不是只有当前生效的那条才展开。
@@ -5897,6 +7783,25 @@ function buildPanelModel(node) {
     }
   }
 
+  // 分页条：只有一页时不占位置
+  if (totalPages > 1) {
+    /*
+     * 折到其他页的预设里，有"待记录"的必须在这条上露出来：
+     * 面板会自动翻到当前生效预设所在页（上面 :6812），一页又只装 config.pageRoots 条，
+     * 于是别的预设的黄点根本不在屏幕上 —— 用户看到的正是"红点给改没了"（2026-12-30）。
+     */
+    const onPage = new Set(roots);
+    let offDirty = 0;
+    for (const rk of allRoots) {
+      if (onPage.has(rk)) continue;
+      if (computePresetState(rk) === STATE_DIRTY) offDirty += 1;
+      for (const ck of listChildKeys(rk)) {
+        if (computePresetState(ck) === STATE_DIRTY) offDirty += 1;
+      }
+    }
+    rows.push({ kind: "pager", page: page + 1, totalPages, offDirty });
+  }
+
   // 面板右上角的小开关 + 分隔线
   rows.push({ kind: "divider" });
   rows.push({
@@ -5933,6 +7838,9 @@ function buildPanelSignature(node, rows) {
     if (row.kind === "toolbar") {
       return `T|${row.hideCrud ? 1 : 0}|${row.hotkey || ""}`;
     }
+    if (row.kind === "pager") {
+      return `P|${row.page}/${row.totalPages}|${row.offDirty || 0}`;
+    }
     return "D";
   });
   return parts.join("::");
@@ -5954,8 +7862,13 @@ function panelHeightOf(rows) {
 function drawPanel(ctx, node, widgetWidth, y, rows) {
   node.__wpsLastPanelDrawY = y;
 
+  // Ultra 需求2：拉远时把面板**内容**也按同一个系数放大（字号/行高一起跟上）。
+  // 下面整段仍然用"设计单位"写（x=10、width、rowY、各种 fontSize 一律不动），
+  // 只在 save() 之后套一次画布变换 ⇒ 内部所有绘制与 measureText 自洽。
+  // widgetWidth 是画布给的**实际**宽度，所以换算成设计宽度要除回去。
+  const f = panelContentFactor();
   const x = 10;
-  const width = Math.max(180, widgetWidth - 20);
+  const width = Math.max(180, (widgetWidth - 20 * f) / f);
   const hideCrud = !!ensureStore()?.options?.hideCrudButtons;
 
   const listHeight = panelHeightOf(rows);
@@ -6002,6 +7915,14 @@ function drawPanel(ctx, node, widgetWidth, y, rows) {
   const dotCx = x + width - 20;
 
   ctx.save();
+
+  if (f !== 1) {
+    // 一次变换搞定整块内容：x 从节点左边算起（左右缩进跟着放大），
+    // y 锚在面板顶边 —— y 本身是画布给的实际坐标，不能再乘 f。
+    // 设计点 p → 实际：x 轴 p*f；y 轴 y + (p-y)*f。
+    ctx.translate(0, y * (1 - f));
+    ctx.scale(f, f);
+  }
 
   ctx.beginPath();
   ctx.rect(x - 4, y - 4, width + 8, totalHeight + 8);
@@ -6065,6 +7986,35 @@ function drawPanel(ctx, node, widgetWidth, y, rows) {
       if (versionRight - versionW - (statusDotX + 10 + stateTextW) > 12) {
         ctx.fillStyle = "#5f656d";
         ctx.fillText(versionLabel, versionRight - versionW, rowY + h * 0.62);
+      }
+      continue;
+    }
+
+    if (row.kind === "pager") {
+      // ◀ 第 x/y 页 ▶（左右箭头是按钮，中间页码只读）
+      ctx.textBaseline = "alphabetic";
+      ctx.font = "12px Arial";
+      ctx.fillStyle = row.page <= 1 ? "#5f656d" : "#c9ced4";
+      ctx.fillText("◀", x + 16, rowY + h * 0.68);
+      ctx.fillStyle = row.page >= row.totalPages ? "#5f656d" : "#c9ced4";
+      const nextLabel = "▶";
+      ctx.fillText(nextLabel, x + width - 16 - ctx.measureText(nextLabel).width, rowY + h * 0.68);
+      const pageLabel = `第 ${row.page}/${row.totalPages} 页`;
+      const pw = ctx.measureText(pageLabel).width;
+      ctx.fillStyle = "#9aa0a8";
+      ctx.fillText(pageLabel, x + (width - pw) / 2, rowY + h * 0.68);
+      // 其他页还有待记录 ⇒ 翻页行左端亮黄点并写出条数（不然看着像"没有改动"）
+      if (row.offDirty > 0) {
+        const sc = STATE_COLORS[STATE_DIRTY];
+        const dotX = x + width - 16 - ctx.measureText(nextLabel).width - 16;
+        ctx.beginPath();
+        ctx.arc(dotX, rowY + h / 2, 4, 0, Math.PI * 2);
+        ctx.fillStyle = sc.dot;
+        ctx.fill();
+        ctx.font = "10px Arial";
+        const hint = `另有 ${row.offDirty} 条待记录`;
+        ctx.fillStyle = sc.text;
+        ctx.fillText(hint, dotX - ctx.measureText(hint).width - 6, rowY + h * 0.64);
       }
       continue;
     }
@@ -6314,13 +8264,16 @@ function drawPanel(ctx, node, widgetWidth, y, rows) {
   }
 
   // 把这份布局信息交给浮层同步使用（画布坐标，未经变换）
+  // Ultra 需求2：上面套了 f 倍变换，所以这里必须写**实际**尺寸，
+  // 否则读它的人拿到的是设计值、和屏幕上的面板对不上。
   node.__wpsPanelLayout = {
     panelTop: y,
-    panelHeight: totalHeight,
-    listHeight,
-    panelX: x,
-    panelWidth: width,
-    dotCanvasX: dotCx,
+    panelHeight: totalHeight * f,
+    listHeight: listHeight * f,
+    panelX: x * f,
+    panelWidth: width * f,
+    dotCanvasX: dotCx * f,
+    contentFactor: f,
   };
 
 
@@ -6340,9 +8293,26 @@ function drawPanel(ctx, node, widgetWidth, y, rows) {
  */
 function panelGeomOf(node, baseY = 0) {
   const rows = node.__wpsPanelRows || [];
-  const widgetWidth = node.size?.[0] ?? 300;
+  // Ultra 需求2：node.size 已经被缩放补偿放大成 基准×f，而本函数算的、
+  // hitTestLocal 判的、drawPanel 画的都是**设计坐标**（绘制端另套 ctx.scale(f,f)）。
+  // 所以这里必须和 drawPanel 用同一条换算式除回 f —— 之前直接拿 node.size[0]，
+  // 导致"画在窄的一条、命中判定按宽 f 倍的一条"⇒ 拉远之后整块点击区错位，
+  // 用户症状＝图4「聚焦模式回不去」（点不到那一行）。
+  const f = panelContentFactor();
+  /*
+   * 宽度必须和 drawPanel 用**同一个输入**，否则"画在 A、判在 B"。
+   * drawPanel 拿的是 LiteGraph 传进来的控件宽（画布空间），换算式是
+   *   width = (widgetWidth - 20f) / f                                   —— @drawPanel
+   * 这里以前写的是 `(node.size[0] / f)` 再套同一条式子，等于除了两次 f：
+   *   width = node.size[0]/f² - 20                                      ⇒ f=2、外框 600 时
+   *   画出 280 宽、命中只有 130 宽 ⇒ 每行右半边（状态点/红点/整行）点不上。
+   * 现在直接取绘制那一帧记下的实测控件宽（__wpsLastDrawFacts.widgetWidth），
+   * 拿不到就退回外框宽，两种情况都只除一次 f。
+   */
+  const drawnW = Number(node.__wpsLastDrawFacts?.widgetWidth);
+  const widgetWidth = Number.isFinite(drawnW) && drawnW > 0 ? drawnW : (Number(node.size?.[0]) || 300);
   const x = 10;
-  const width = Math.max(180, widgetWidth - 20);
+  const width = Math.max(180, (widgetWidth - 20 * f) / f);
 
   const geom = {
     x,
@@ -6356,6 +8326,7 @@ function panelGeomOf(node, baseY = 0) {
     header: null,
     toolbar: null,
     compactRect: null,  // 圆形清爽开关
+    pagerRect: null,    // 分页条（◀ 第x/y页 ▶）
   };
 
   let cy = baseY + PANEL_PADDING;
@@ -6386,6 +8357,10 @@ function panelGeomOf(node, baseY = 0) {
         w: (r + 5) * 2,
         h: (r + 5) * 2,
       };
+      continue;
+    }
+    if (row.kind === "pager") {
+      geom.pagerRect = { y: rowY, h };
       continue;
     }
     if (row.kind !== "preset") continue;
@@ -6438,28 +8413,34 @@ function hitTest(node, pos) {
   // drawPanel 用"面板局部坐标"（从 0 起算），但 mouse 回调给的坐标在不同
   // ComfyUI 版本里可能是控件画布内部坐标（多了 drawY 偏移）。与其猜，
   // 不如让两种解释各自算一遍，谁落在面板实际高度内就信谁。
-  const panelH = panelHeightOf(node.__wpsPanelRows || []);
+  //
+  // Ultra 需求2：绘制端套了 f 倍变换 ⇒ 鼠标给的是**实际**像素，必须先除回
+  // 设计单位再喂给 geom/hitTestLocal（它们一直算的是设计坐标）。
+  // 范围判定用实际高度，容差也保持实际像素，手感不变。
+  const f = panelContentFactor();
+  const panelH = panelHeightOf(node.__wpsPanelRows || []) * f;
+  const xDesign = pos[0] / f;
   const candidates = [];
-  const shifted = pos[1] - drawY;
-  const raw = pos[1];
+  const shiftedActual = pos[1] - drawY;
+  const rawActual = pos[1];
 
   // 优先选"落在面板范围内"的那种解释
-  const shiftedOk = shifted >= -2 && shifted <= panelH + 2;
-  const rawOk = raw >= -2 && raw <= panelH + 2;
+  const shiftedOk = shiftedActual >= -2 && shiftedActual <= panelH + 2;
+  const rawOk = rawActual >= -2 && rawActual <= panelH + 2;
 
-  if (shiftedOk && !rawOk) candidates.push(shifted);
-  else if (rawOk && !shiftedOk) candidates.push(raw);
-  else if (shiftedOk && rawOk) candidates.push(shifted, raw);
-  else candidates.push(shifted, raw); // 都不在范围内也试一遍，交给宽松命中兜底
+  if (shiftedOk && !rawOk) candidates.push(shiftedActual / f);
+  else if (rawOk && !shiftedOk) candidates.push(rawActual / f);
+  else if (shiftedOk && rawOk) candidates.push(shiftedActual / f, rawActual / f);
+  else candidates.push(shiftedActual / f, rawActual / f); // 都不在范围内也试一遍，交给宽松命中兜底
 
   for (const localY of candidates) {
-    const hit = hitTestLocal(node, pos[0], localY);
+    const hit = hitTestLocal(node, xDesign, localY);
     if (hit) return hit;
   }
 
   // 兜底：整行右侧区域也算点到缺失标记
   for (const localY of candidates) {
-    const hit = hitTestLenient(node, pos[0], localY);
+    const hit = hitTestLenient(node, xDesign, localY);
     if (hit) return hit;
   }
 
@@ -6500,6 +8481,16 @@ function hitTestLocal(node, xIn, localY) {
   // 圆形清爽开关（现在画在列表下方那一行）
   if (inside(geom.compactRect)) return { kind: "compact" };
 
+  // 分页条：左端 ◀、右端 ▶（中间文字是只读的页码）
+  if (geom.pagerRect) {
+    const pr = geom.pagerRect;
+    if (localY >= pr.y && localY <= pr.y + pr.h) {
+      if (x >= geom.x + 6 && x <= geom.x + 42) return { kind: "pagerPrev" };
+      if (x >= geom.x + geom.width - 42 && x <= geom.x + geom.width - 6)
+        return { kind: "pagerNext" };
+    }
+  }
+
   // 缺失节点标记优先（它在最右边那一带，和状态点挨着）
   for (const [key, rect] of Object.entries(geom.missingRects)) {
     if (inside(rect)) return { kind: "missing", key };
@@ -6523,6 +8514,8 @@ function hitTestLocal(node, xIn, localY) {
 }
 
 function handlePanelMouse(node, event, pos) {
+  // DOM 浮层模式：命中交给原生 DOM 事件，画布侧一律不接
+  if (domPanelActive(node)) return false;
   const rows = node.__wpsPanelRows || [];
   if (!rows.length) return false;
 
@@ -6548,6 +8541,7 @@ function handlePanelMouse(node, event, pos) {
     if (hit?.kind === "compact") return true; // 抬手时切换
     if (hit?.kind === "missing") return true; // 抬手时弹窗
     if (hit?.kind === "expander") return true;
+    if (hit?.kind === "pagerPrev" || hit?.kind === "pagerNext") return true; // 抬手时翻页
 
     if (hit?.kind === "row") {
       node.__wpsPanelDragState = {
@@ -6579,6 +8573,13 @@ function handlePanelMouse(node, event, pos) {
       switchPreset(node, overKey);
       return true;
     }
+  }
+
+  if (hit?.kind === "pagerPrev" || hit?.kind === "pagerNext") {
+    setNodePage(node, (node.__wpsPage || 0) + (hit.kind === "pagerNext" ? 1 : -1));
+    refreshPresetWidgets(node);
+    app.graph?.setDirtyCanvas(true, true);
+    return true;
   }
 
   if (hit?.kind === "compact") {
@@ -6663,17 +8664,96 @@ function promptRenamePreset(node, key = null, triggerEvent = null) {
   return true;
 }
 
+/*
+ * 【方案2：聚焦模式下禁止切换记录】（2026-12-31 用户拍板）
+ * 聚焦隐藏开着时，任何"切换预设/子模式"的入口在 switchPreset 最前面被拦下：
+ * 不做快照恢复、不重算过滤、不摘/装节点、不重绘 —— 直接顶部 toast 提示。
+ * 所有入口（列表行点击 / 上一个下一个 / Alt 快捷键 / 拖拽换位）最终都汇入
+ * switchPreset，这一刀即全覆盖；选中、画布、红黄点、分页一律原样不动。
+ */
+function focusSwitchBlockToast() {
+  const old = document.getElementById("wps-img-toast");
+  if (old) old.remove();
+  const box = document.createElement("div");
+  box.id = "wps-img-toast";
+  box.style.cssText =
+    "position:fixed;left:50%;top:14px;transform:translateX(-50%);z-index:100000;" +
+    "max-width:min(720px,92vw);padding:8px 14px;border-radius:10px;" +
+    "background:#2a241f;border:1px solid #6b573d;color:#f1ece8;font-size:13px;" +
+    "box-shadow:0 6px 24px rgba(0,0,0,.45);";
+  box.textContent = "当前处于聚焦模式，请先退出聚焦模式再切换记录 / Exit Focus Mode before switching presets";
+  document.body.appendChild(box);
+  setTimeout(() => box.remove(), 4000);
+}
+
 function switchPreset(node, key) {
   const target = String(key);
+
+  /* 聚焦开着＝拦截一切用户切换（opts.force 仅供删除后的兜底落位用）。 */
+  if (config.focusHideUnused === true && !switchPreset.__forcePass) {
+    focusSwitchBlockToast();
+    return;
+  }
 
   if (!isPresetInputLinked(node)) {
     setIndexWidgetValue(node, normalizeIndex(rootKeyOf(target)));
   }
 
-  const { missing } = applyPresetHierarchy(target);
+  let { missing } = applyPresetHierarchy(target);
 
   syncActiveKey(node, target);
   node.__wpsLastAppliedIndex = normalizeIndex(rootKeyOf(target));
+
+  /*
+   * 【方案1：聚焦下收敛循环】（2026-12-31 用户指定双算＋同日纠正"必须通用"）
+   * 聚焦硬摘的摘/装存在轮间时序抖动，任何工作流都可能出现"这一遍还没轮到装回"。
+   * 所以不写死两遍：**重复"装回→套状态→停放→核对"直到缺失为空或名单不再变化**
+   * （= 收敛），上限 3 轮防呆。applyStateToNode/停放/装回都可重入，幂等。
+   * 这是与工作流内容无关的通用收敛，不针对任何具体节点。
+   */
+  if (focusHardActive()) {
+    /*
+     * 完整判据（2026-12-31 探针抓到"记着但停着"漏装后修正）：
+     * 收敛目标＝当前预设的记录集 ⊆ 图上 ∪ 真缺失。
+     * 「记录里该有、此刻却还躺在停放区」的节点（stuck）和真缺失一样，
+     * 都必须再来一遍装回；只看 missing 会被停放豁免骗成 0 而提前收工。
+     */
+    const stuckIds = () => {
+      const parkedRec = parkEnabled() ? (parkStore()?.nodes || {}) : {};
+      const tracked = Object.keys(ensureStore()?.presets?.[target]?.nodes || {});
+      return tracked.filter((id) => !app.graph?.getNodeById?.(Number(id)) && parkedRec[String(id)]);
+    };
+    let prevFp = "";
+    for (let pass = 2; pass <= 3; pass += 1) {
+      const stuck = stuckIds();
+      if (!missing.length && !stuck.length) break; // 记录全部在图上：收敛
+      try {
+        const again = applyPresetHierarchy(target);
+        if (!again.ok) break;
+        missing = again.missing;
+      } catch (error) {
+        console.warn(`[${EXTENSION_NAME}] 聚焦收敛第 ${pass} 遍失败（保留上一遍结果）`, error);
+        break;
+      }
+      const fp = [...missing.map((e) => nodeInfoOf(e).id), ...stuckIds()].sort().join(",");
+      const afterStuck = stuckIds().length;
+      if (fp === prevFp && !afterStuck) break; // 名单与停放都稳定：继续算也不会好
+      prevFp = fp;
+    }
+    const leftoverStuck = stuckIds();
+    if (leftoverStuck.length) {
+      console.error(
+        `[${EXTENSION_NAME}] preset ${target} 收敛后仍有 ${leftoverStuck.length} 个记录节点停在停放区 → ${leftoverStuck.join(", ")}`
+      );
+    }
+    if (missing.length) {
+      // 通用诊断：真到收敛上限还缺的，把是谁直接打出来（任何工作流适用）
+      console.error(
+        `[${EXTENSION_NAME}] preset ${target} 收敛后仍缺 ${missing.length} 个节点 → ` +
+          missing.map((e) => `${nodeInfoOf(e).title || "?"}#${nodeInfoOf(e).id}(${nodeInfoOf(e).type || "?"})`).join(", ")
+      );
+    }
+  }
 
   if (isChildKey(target)) {
     node.__wpsExpanded = node.__wpsExpanded || {};
@@ -6919,10 +8999,17 @@ function diagnose(node) {
 function applyCrudVisibility(node) {
   if (!Array.isArray(node?.widgets)) return;
   const hide = !!ensureStore()?.options?.hideCrudButtons;
+  /*
+   * DOM 浮层模式：底部那排带色按钮已经在 HTML 面板里画了一份，
+   * 节点上再留一份就是屏幕上两份底栏 —— 所以 DOM 模式下**全部**收掉，
+   * 连设置按钮也收（面板底栏自带设置入口，出口没丢）。节点只剩标题栏当锚点。
+   */
+  const domMode = domPanelActive(node);
   for (const widget of node.widgets) {
     if (!widget?.__wpsControlButton) continue;
-    // 设置按钮永远显示 —— 否则进入清爽模式后就没有任何出口
-    const keep = !hide || widget.__wpsControlButton === "settings";
+    /* 清爽模式＝只留预设列表＋分页（2026-12-31 用户拍板，判据随需求改第 1 次）：
+       自绘回落路径同样全收，出口是画布上的圆形开关 / DOM 底栏的整行按钮，不会没有退路。 */
+    const keep = !domMode && !hide;
     if (widget.__wpsOriginalType === undefined) widget.__wpsOriginalType = widget.type;
 
     if (keep) {
@@ -6975,6 +9062,64 @@ function applyCrudVisibility(node) {
   node.__wpsPanelRowsChanged = true;
 }
 
+/**
+ * DOM 模式与原生按钮显隐的对账。
+ *
+ * 只在"模式相对上次应用真的变了"那一拍才调 applyCrudVisibility ——
+ * 那个函数无条件把面板签名清空并置 __wpsPanelRowsChanged，进热路径会
+ * 每拍触发一次重排（节点抖动）。这里一次比较换掉整条重排。
+ */
+function syncDomPanelButtons(node) {
+  const domMode = domPanelActive(node);
+  if (node.__wpsDomBtnState === domMode) return false;
+  node.__wpsDomBtnState = domMode;
+  applyCrudVisibility(node);
+  /* preset_index 是原生 combo、没有 __wpsControlButton 标记，上面那个循环管不到它；
+     DOM 模式不收掉它，节点上就顶着一整条巨大的下拉框（列表入口已在浮层里，它只是重复信息）。 */
+  applyPresetIndexVisibility(node);
+  // 控件高度变了，让既有的"按内容收高"通路把节点缩回锚块（只缩不涨，收敛不抖）
+  try {
+    fitNodeToContent(node);
+  } catch (_) {}
+  return true;
+}
+
+/**
+ * DOM 浮层模式下把原生 preset_index 控件收成 0 高，退出该模式时原样还回去。
+ *
+ * 【为什么安全】走的是前端自己的可见性开关 `widget.hidden`（见 applyCrudVisibility
+ * 里那段注释：1.53.6 的判据是 w.hidden，不是 type），**不碰 type、不碰 value、
+ * 不碰 widgets_values 的顺序** —— 序列化里 preset_index 仍是第 0 位，老工作流照读；
+ * 外部连线改它的值仍然会触发切换（值通路没断）。
+ * 高度压成 [0,-4]：_arrangeWidgets 每次 +4，净效果 0，节点因此能缩到只剩标题栏。
+ */
+function applyPresetIndexVisibility(node) {
+  const widget = (node?.widgets || []).find((w) => w && w.name === "preset_index");
+  if (!widget) return;
+
+  if (!domPanelActive(node)) {
+    if (!widget.__wpsIdxHidden) return;
+    widget.hidden = false;
+    widget.computedDisabled = false;
+    // 必须还原它原本的 computeSize，删掉会让 combo 退回默认宽度算法
+    if (widget.__wpsIdxSavedComputeSize) widget.computeSize = widget.__wpsIdxSavedComputeSize;
+    else delete widget.computeSize;
+    delete widget.__wpsIdxSavedComputeSize;
+    delete widget.computedHeight;
+    widget.y = undefined;
+    widget.last_y = undefined;
+    widget.__wpsIdxHidden = false;
+    return;
+  }
+
+  if (widget.__wpsIdxHidden) return;
+  widget.__wpsIdxSavedComputeSize = widget.computeSize;
+  widget.__wpsIdxHidden = true;
+  widget.hidden = true;
+  widget.computedDisabled = true;
+  widget.computeSize = () => [0, -4];
+}
+
 /* ------------------------------------------------------------------ *
  *  面板挂载
  *
@@ -6983,12 +9128,639 @@ function applyCrudVisibility(node) {
  *  都是浮在画布上的 HTML 元素，避免坐标系与缩放带来的问题。
  * ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ *
+ *  DOM 浮层面板（config.panelDomOverlay = true 时走这条）
+ *
+ *  【为什么整套换掉】面板原先画在 LiteGraph 画布里 ⇒ 它占的是"画布单位"，
+ *  节点外框必须被撑高去容纳它，于是画布缩放时只能靠 scale(1/scale) 这类
+ *  数值补偿去追，一追就出四个病：跳大跳小 / 底部按钮压住列表 / 按钮下面
+ *  大片空白 / 行增减时高度乱跳。这一版彻底放弃补偿：面板改成挂在
+ *  document.body 上的 fixed 浮层，尺寸一律用正常屏幕像素，内部三段纵向
+ *  flex —— 顶栏固定、中间列表自己滚、底栏按普通文档流排在列表下方
+ *  （不 absolute、不负 margin、不写死居中）。节点只当锚点，不再长高。
+ *
+ *  【不复用 .wps-layer 那条链】:903 的注释写明那套带 scale 补偿的浮动
+ *  按钮在真实 ComfyUI 里整层失效，已停用。本浮层自己挂载、自己跟随。
+ * ------------------------------------------------------------------ */
+
+const DOM_PANEL_WIDTH = 420; // 面板宽（屏幕像素，恒定，不随画布缩放）
+
+/** DOM 模式是否对这个节点生效（异常时 fail-open 回落画布自绘） */
+function domPanelActive(node) {
+  if (!config.panelDomOverlay) return false;
+  if (!node || node.__wpsDomPanelBroken) return false;
+  return true;
+}
+
+/**
+ * 顶部拖动把手的事件绑定（2026-12-31）。
+ *
+ * 病根：红框那条 = LiteGraph 节点标题栏，屏幕高 = NODE_TITLE_HEIGHT×画布缩放，
+ * 拉远后只剩几个像素，抓不到。把手是一块 body 上的 fixed 浮层，最低给到屏幕
+ * 24px（勾选「保持大小」时按 30px），按住直接写 node.pos（位移÷scale），
+ * pointerdown 即 preventDefault+stopPropagation ⇒ 不会连带拖动画布/框选。
+ * 松手调 app.graph.change() 标脏 ⇒ 位置正常持久化、不跳回。
+ * 只处理左键；其它按键放行。不拦 wheel，滚轮照常穿透缩放画布。
+ */
+function bindDomPanelGrab(node, grab) {
+  grab.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const scale = canvasScale();
+    // 实测新前端 node.pos 是 {0:x,1:y} 对象而非数组，禁 Array.isArray；
+    // 起点用 .x/.y 兼容属性读（LiteGraph 两种形态都维护），写入走 [0]/[1]。
+    const px0 = Number(node?.pos?.[0]);
+    const py0 = Number(node?.pos?.[1]);
+    if (!Number.isFinite(scale) || scale <= 0 ||
+        !node?.pos || !Number.isFinite(px0) || !Number.isFinite(py0)) return;
+    const sx = e.clientX;
+    const sy = e.clientY;
+    try { grab.setPointerCapture(e.pointerId); } catch (error) {}
+    grab.classList.add("wpd-grabbing");
+    const move = (ev) => {
+      try { ev.preventDefault(); } catch (error) {}
+      node.pos[0] = px0 + (ev.clientX - sx) / scale;
+      node.pos[1] = py0 + (ev.clientY - sy) / scale;
+      try { app.canvas.setDirty(true, true); } catch (error) {}
+    };
+    const up = () => {
+      try { grab.releasePointerCapture(e.pointerId); } catch (error) {}
+      grab.classList.remove("wpd-grabbing");
+      grab.removeEventListener("pointermove", move);
+      grab.removeEventListener("pointerup", up);
+      grab.removeEventListener("pointercancel", up);
+      // 标脏图：保存/重载后位置保持，不跳回
+      try { app.graph?.change?.(); } catch (error) {}
+    };
+    grab.addEventListener("pointermove", move);
+    grab.addEventListener("pointerup", up);
+    grab.addEventListener("pointercancel", up);
+  });
+}
+
+function installDomPanelStyle() {
+  if (document.getElementById("wpd-style")) return;
+  const style = document.createElement("style");
+  style.id = "wpd-style";
+  /* 字号 ≥12px、命中区 ≥32px、正文对比度 ≥4.5:1（尺子 02-界面质量） */
+  style.textContent = `
+    .wpd-panel {
+      /* 层级：宿主前端弹层实测最高 = 2001（.comfyui-split-button-popup.hover），
+         设置弹窗 comfy-modal=100 / comfy-menu=999 ⇒ 面板取 2001，不再全局置顶压住设置窗口。 */
+      position: fixed; z-index: 2001; box-sizing: border-box;
+      /* 取消勾选「拉远保持大小」时面板要写 transform: scale(z)（见 syncDomPanelPosition）。
+         浏览器默认原点是中心 ⇒ 面板会往自己盒子里缩（左边缘右移、顶边下移），
+         而节点外框按左上角画 ⇒ 用户看到的"分开/像锁了缩放"。原点必须钉左上角，
+         与外框同一基准（旧按钮浮层 .wps-el @L481 早就是这么写的，DOM 面板漏了）。 */
+      transform-origin: top left;
+      display: flex; flex-direction: column;
+      width: ${DOM_PANEL_WIDTH}px; max-width: calc(100vw - 24px);
+      max-height: calc(100vh - 24px);
+      background: #23262b; border: 1px solid #4a4f57; border-radius: 8px;
+      font: 13px/1.45 "Segoe UI", "Microsoft YaHei", Arial, sans-serif;
+      color: #e6e8ea; pointer-events: auto; overflow: hidden;
+      box-shadow: 0 6px 22px rgba(0,0,0,.55);
+    }
+    /* 顶：preset_index / 标题 —— 固定，不参与伸缩 */
+    .wpd-head {
+      flex: 0 0 auto; padding: 8px 10px; background: #2a2e33;
+      border-bottom: 1px solid #3a3f45; font-size: 14px; color: #ffd479;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    /* 中：列表 —— 唯一会伸缩的一段，展开折叠只在这里滚 */
+    .wpd-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 4px; }
+    .wpd-row {
+      display: flex; align-items: center; gap: 6px; min-height: 32px;
+      padding: 0 8px; border-radius: 6px; cursor: pointer; user-select: none;
+      font-size: 14px; color: #dfe3e8;
+    }
+    .wpd-row:hover { background: #34393f; }
+    .wpd-row.wpd-sel { background: #3f6f4a; color: #f2fbf4; font-weight: 600; }
+    .wpd-row.wpd-child { padding-left: 24px; font-size: 13px; }
+    .wpd-label { flex: 1 1 auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .wpd-exp {
+      flex: 0 0 auto; width: 18px; text-align: center; color: #aeb4bb; font-size: 12px;
+    }
+    /* 行首序号：等宽、比名字淡一档 —— 与画布自绘版 L7899-7903 同一套观感，
+       值就是 row.key（父项 "0" / 子项 "0.1"），便于和 preset_index 对照 */
+    .wpd-idx {
+      flex: 0 0 auto; min-width: 26px;
+      font: bold 13px Consolas, "Courier New", monospace; color: #a8aeb5;
+    }
+    .wpd-row.wpd-child .wpd-idx { color: #8f959c; font-weight: 400; }
+    .wpd-row.wpd-sel .wpd-idx { color: #333333; }
+    .wpd-dot {
+      flex: 0 0 auto; width: 12px; height: 12px; border-radius: 50%;
+      background: #ff3b3b; border: 1px solid #7a1f1f; cursor: pointer;
+    }
+    /* 行尾状态点：暗红=未记录 / 黄=待记录 / 绿=已记录（与画布自绘版 STATE_COLORS 同源） */
+    .wpd-sdot {
+      flex: 0 0 auto; width: 11px; height: 11px; border-radius: 50%;
+      box-shadow: inset 0 0 0 1px rgba(0,0,0,.35);
+    }
+    .wpd-pager {
+      display: flex; align-items: center; justify-content: center; gap: 10px;
+      min-height: 32px; font-size: 13px; color: #aeb4bb;
+    }
+    .wpd-pager .wpd-btn { flex: 0 0 auto; min-width: 36px; }
+    /* 底：带色按钮区 —— 普通文档流排在列表下方，绝不 absolute 覆盖列表 */
+    .wpd-foot {
+      flex: 0 0 auto; padding: 8px; background: #2a2e33;
+      border-top: 1px solid #3a3f45;
+      display: flex; flex-direction: column; align-items: stretch; gap: 6px;
+    }
+    /* 彩色全宽按钮栏：每个按钮独占一行（旧 Ultra 的观感），分页的 ◀▶ 不在此列 */
+    .wpd-foot .wpd-btn { width: 100%; text-align: center; }
+    .wpd-btn {
+      box-sizing: border-box; min-height: 32px; padding: 4px 10px;
+      border-radius: 6px; border: 1px solid #454a52; background: #2f3339;
+      color: #d7dbe0; font: 13px/1.3 "Segoe UI", "Microsoft YaHei", Arial, sans-serif;
+      cursor: pointer; white-space: nowrap;
+    }
+    .wpd-btn:hover { background: #3c424a; border-color: #6a707a; color: #ffffff; }
+    .wpd-btn:active { background: #262a2f; }
+    .wpd-btn.wpd-danger { border-color: #6e3a3a; color: #e8b6b6; }
+    .wpd-btn.wpd-danger:hover { background: #4a2a2a; border-color: #a05050; color: #ffd9d9; }
+    .wpd-foot .wpd-status { flex: 1 1 100%; font-size: 12px; color: #9aa0a8; }
+    /* 顶部拖动把手（2026-12-31）：钉在面板顶边上方的独立细浮层，覆盖节点标题条区域。
+       它的高度按"屏幕像素"给最低值（见 syncDomPanelPosition），画布拉远也不会缩成抓不到的细线。
+       右侧留 44px 不覆盖 —— LiteGraph 原生折叠/图钉图标仍可点。 */
+    .wpd-grab { position: fixed; z-index: 2000; cursor: grab; display: flex; align-items: center; }
+    .wpd-grab.wpd-grabbing { cursor: grabbing; }
+    /* 把手上的标题文字（2026-12-31）：原来 LiteGraph 画在标题条里的 node.title，
+       拉远后被浮层盖住/缩没，这里用 DOM 按屏幕像素原样显示，一字不改。 */
+    .wpd-grab-label {
+      min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+      padding: 0 10px; font: bold 13px/1.2 Arial, "Microsoft YaHei", sans-serif;
+      color: #e8eaed; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+      pointer-events: none; user-select: none;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+/** 节点左上角在屏幕上的位置（fixed 定位用；与 panelAnchor 同一套画布变换） */
+function domPanelScreenPos(node) {
+  const canvasEl = app?.canvas?.canvas;
+  const rect = canvasEl?.getBoundingClientRect?.();
+  const ds = app?.canvas?.ds;
+  if (!rect || !ds) return null;
+  const scale = canvasScale();
+  const px = Number(node?.pos?.[0]);
+  const py = Number(node?.pos?.[1]);
+  const ox = Number(ds.offset?.[0]);
+  const oy = Number(ds.offset?.[1]);
+  if (![px, py, ox, oy].every(Number.isFinite)) return null;
+  return {
+    left: Math.round(rect.left + (px + ox) * scale),
+    top: Math.round(rect.top + (py + oy) * scale),
+  };
+}
+
+function ensureDomPanel(node) {
+  if (!domPanelActive(node)) return null;
+  try {
+    installDomPanelStyle();
+    let panel = node.__wpsDomPanel;
+    // React/Vue 一重建界面就会把我们的节点整块清掉 ⇒ 每轮查 isConnected 补挂
+    if (panel && panel.isConnected) return panel;
+    panel = document.createElement("div");
+    panel.className = "wpd-panel";
+    panel.dataset.wpdNode = String(node.id ?? "");
+    panel.addEventListener("pointerdown", (e) => e.stopPropagation());
+    panel.addEventListener("wheel", (e) => e.stopPropagation(), { passive: true });
+    document.body.appendChild(panel);
+    node.__wpsDomPanel = panel;
+    // 顶部拖动把手：与面板同生命周期，被 React 清掉时一并补挂
+    let grab = node.__wpsDomGrab;
+    if (!grab || !grab.isConnected) {
+      grab = document.createElement("div");
+      grab.className = "wpd-grab";
+      grab.dataset.wpdGrabNode = String(node.id ?? "");
+      grab.title = "按住这里拖动面板（整条都可抓，画布拉远也保持可抓取高度）";
+      // 标题文字：与 LiteGraph 标题条同源（node.title || node.type），由 syncDomPanelPosition 刷新
+      const grabLabel = document.createElement("span");
+      grabLabel.className = "wpd-grab-label";
+      grab.appendChild(grabLabel);
+      node.__wpsGrabLabel = grabLabel;
+      bindDomPanelGrab(node, grab);
+      document.body.appendChild(grab);
+      node.__wpsDomGrab = grab;
+    }
+    uiLogEvent("dompanel+", `#${numericNodeId(node)}`);
+    return panel;
+  } catch (error) {
+    node.__wpsDomPanelBroken = true;
+    console.warn(`[${EXTENSION_NAME}] DOM 面板挂载失败，已回落画布自绘`, error);
+    return null;
+  }
+}
+
+/**
+ * DOM 浮层面板自身的视觉缩放比（写进 panel.style.transform）。
+ *
+ * 病根（2026-12-31 定位）：`.wpd-panel` 是挂在 body 上的 fixed 层、CSS 里是
+ * 固定 420px 宽，全文没有任何代码给它施加过缩放 ⇒ DOM 模式下它**永远**保持
+ * 屏幕尺寸，`panelFixedOnZoomOut` 勾或不勾都一样，用户看到的就是「这个开关
+ * 一直没真正做好」。这里补上真正的执行体：
+ *   · 勾选 = 保持正常大小：恒 1（画布拉多远都不缩，字始终清晰）。
+ *   · 未勾选 = 老行为：z 直接等于画布缩放，面板屏幕宽 = 420×scale，
+ *     与普通节点（size×scale）完全同步 —— 拉远变小、推近变大。
+ * 【为什么不再夹 scaleMin/scaleMax】（判据随需求改，第 17 次；用户原话
+ * 「取消勾选后，右侧预设面板大小仍然锁死/没随画布缩放同步变化……没有像左侧
+ * 普通节点一样同步变小/变大」）：夹下限＝scale 一旦低于 scaleMin(默认 0.8)，
+ * z 就恒等于 scaleMin ⇒ 面板屏幕尺寸一动不动＝用户报的"锁死"。下限这个设置
+ * 项管的是画布自绘路径的补偿（zoomFixFactor），不该拿来钳 DOM 浮层。
+ * 这里只留非法值/极端值兜底（防 0 和 NaN 把面板算没）。
+ * 只读 config，不写任何状态；每帧由 syncDomPanelPosition 调用。
+ */
+function domPanelZoom() {
+  if (config.panelFixedOnZoomOut) return 1;
+  const s = clampNumber(canvasScale(), 0.05, 20, 1);
+  return s;
+}
+
+/** 节点标题栏的画布单位高度（面板挂在它下面，标题栏留着当拖拽把手） */
+function domPanelTitleUnits() {
+  const th = Number.isFinite(globalThis?.LiteGraph?.NODE_TITLE_HEIGHT)
+    ? globalThis.LiteGraph.NODE_TITLE_HEIGHT
+    : 30;
+  return th;
+}
+
+/*
+ * 位置 + 尺寸同步（每帧一次）。
+ *
+ * 【为什么两边都要写】用户要求「节点框和预设面板是一个整体，面板贴在节点内部、
+ * 随节点边界同步」。面板是挂在 body 上的 fixed 层（屏幕像素恒定＝画布拉远不缩小），
+ * 节点是画布单位 —— 只写 left/top 的话，外框该多大没人管，一旦别的代码
+ * （fitNodeToContent / 原生 preset_index 收掉）把框收窄，就变成框一条杠、面板悬外面。
+ * 所以这里反过来：**以面板实测尺寸为唯一真源**，把节点外框写成罩住面板的屏幕盒
+ * （宽/高都除以 scale 换算回画布单位）。这样移动节点、平移缩放画布时，
+ * 框跟着面板一起走、一起保持大小，两者永不分离。
+ */
+function syncDomPanelPosition(node) {
+  const panel = node?.__wpsDomPanel;
+  if (!panel || !panel.isConnected) {
+    try {
+      const g = node?.__wpsDomGrab;
+      if (g && g.style.display !== "none") g.style.display = "none";
+    } catch (error) {}
+    return;
+  }
+  const pos = domPanelScreenPos(node);
+  if (!pos) return;
+  const scale = canvasScale();
+  // 缩放开关的执行点（每帧一次，勾选/拉画布都当场跟上）：
+  // transform-origin 是 top left ⇒ 只改视觉大小，left/top 与命中区跟着盒子走，
+  // 不会出现「看得见点不动」或坐标偏移。
+  const z = domPanelZoom();
+  if (panel.__wpdZoom !== z) {
+    panel.style.transform = z === 1 ? "" : `scale(${z})`;
+    panel.__wpdZoom = z;
+  }
+  const titleU = node?.collapsed ? 0 : domPanelTitleUnits();
+  const top = pos.top + Math.round(titleU * scale);
+  if (panel.__wpdLeft !== pos.left || panel.__wpdTop !== top) {
+    panel.style.left = `${pos.left}px`;
+    panel.style.top = `${top}px`;
+    panel.__wpdLeft = pos.left;
+    panel.__wpdTop = top;
+  }
+  // 顶部拖动把手：底边钉面板顶边，高 = max(标题条屏幕高, 最低可抓值)。
+  // 不足的部分向上补到节点上方的空白区 —— 永远不盖住面板内部的列表/按钮。
+  // 勾选「保持大小」→ 最低 30px（正常尺寸）；未勾选 → 最低 24px 屏幕像素兜底。
+  try {
+    const grab = node.__wpsDomGrab;
+    if (grab && grab.isConnected) {
+      // 注意：panel 是 position:fixed，offsetParent 恒为 null，不能用它判可见
+      const cs = getComputedStyle(panel);
+      const visible = cs.display !== "none" && cs.visibility !== "hidden";
+      const wantDisp = visible ? "" : "none";
+      if (grab.style.display !== wantDisp) grab.style.display = wantDisp;
+      if (visible) {
+        // 最小可抓高度 ×3（2026-12-31 用户要求：拉远后加厚方便拖动）
+        const minH = (config.panelFixedOnZoomOut ? domPanelTitleUnits() : 24) * 3;
+        const gh = Math.max(Math.round(titleU * scale), minH);
+        const gw = Math.max(40, Math.round((Number(panel.offsetWidth) || DOM_PANEL_WIDTH) * z) - 44);
+        const gt = top - gh;
+        // 用户指定固定文案（2026-12-31）：不随节点改名变化
+        const gtext = "comfyui-preset-switch-Ultra 预设状态切换";
+        const sig = `${pos.left}|${gt}|${gw}|${gh}|${gtext}`;
+        if (grab.__wpdGSig !== sig) {
+          grab.style.left = `${pos.left}px`;
+          grab.style.top = `${gt}px`;
+          grab.style.width = `${gw}px`;
+          grab.style.height = `${gh}px`;
+          const label = node.__wpsGrabLabel && node.__wpsGrabLabel.isConnected
+            ? node.__wpsGrabLabel : grab.querySelector(".wpd-grab-label");
+          if (label) {
+            label.textContent = gtext;
+            node.__wpsGrabLabel = label;
+          }
+          grab.__wpdGSig = sig;
+        }
+      }
+    }
+  } catch (error) {
+    // 把手定位失败只影响抓取区，不影响面板本身可用
+  }
+  try {
+    // offsetWidth/Height 是**未变换**的布局盒 ⇒ 乘 z 才是屏幕上真占的像素，
+    // 否则勾掉开关后外框会比面板大出一截（＝框与面板分离）。
+    const pw = (Number(panel.offsetWidth) || DOM_PANEL_WIDTH) * z;
+    const ph = (Number(panel.offsetHeight) || 0) * z;
+    if (!(ph > 0)) return;
+    const wantW = pw / scale;
+    const wantH = titleU + ph / scale;
+    const cur = node.size;
+    const drift =
+      !Array.isArray(cur) ||
+      Math.abs(Number(cur[0]) - wantW) > 0.5 ||
+      Math.abs(Number(cur[1]) - wantH) > 0.5;
+    if (!drift) return;
+    if (typeof node.setSize === "function") node.setSize([wantW, wantH]);
+    else node.size = [wantW, wantH];
+  } catch (error) {
+    // 尺寸同步失败只影响外框贴合，不影响面板本身可用
+  }
+}
+
+/**
+ * 分页条（◀ 第 x / y 页 · 其他页待记录 n ▶）。
+ *
+ * 【翻页为什么要手动作废面板签名】renderDomPanel 有道「行模型没变就不重建」的
+ * 早退门（panel.__wpdSig === sig）。签名算的是预设内容、不含页码，所以点了 ◀▶
+ * 之后状态确实换了页、行模型也换了，但那道门认为「没变」，屏上还是上一页——
+ * 用户看到的就是「翻页不能用」。这里只清**面板自己那份副本** __wpdSig 逼它重建
+ * 一次；node.__wpsPresetPanelSignature 一个字都不动（两边同时为 null 反而命中门）。
+ */
+function buildDomPager(node, pageInfo) {
+  const go = (delta) => {
+    if (!setNodePage(node, (node.__wpsPage || 0) + delta)) return;
+    if (node.__wpsDomPanel) node.__wpsDomPanel.__wpdSig = null;
+    try {
+      refreshPresetWidgets(node);
+    } catch (error) {
+      renderDomPanel(node);
+    }
+    app.graph?.setDirtyCanvas(true, true);
+  };
+
+  const pager = document.createElement("div");
+  pager.className = "wpd-pager";
+  const prev = document.createElement("button");
+  prev.type = "button";
+  prev.className = "wpd-btn";
+  prev.textContent = "◀";
+  prev.addEventListener("click", () => go(-1));
+  const info = document.createElement("span");
+  info.textContent = `第 ${pageInfo.page} / ${pageInfo.totalPages} 页` +
+    (pageInfo.offDirty ? ` · 其他页待记录 ${pageInfo.offDirty}` : "");
+  const next = document.createElement("button");
+  next.type = "button";
+  next.className = "wpd-btn";
+  next.textContent = "▶";
+  next.addEventListener("click", () => go(1));
+  pager.append(prev, info, next);
+  return pager;
+}
+
+/** 渲染：顶栏 / 列表 / 底栏三段。数据全部来自 buildPanelModel 与 WIDGET_BUTTONS。 */
+function renderDomPanel(node) {
+  if (!domPanelActive(node)) {
+    disposeDomPanel(node);
+    return;
+  }
+  try {
+    const panel = ensureDomPanel(node);
+    if (!panel) return;
+
+    const rows = node.__wpsPanelRows || [];
+    const sig = node.__wpsPresetPanelSignature;
+    if (panel.__wpdSig === sig && panel.firstChild) {
+      syncDomPanelPosition(node);
+      return; // 行模型没变就不重建 DOM，避免闪烁
+    }
+    panel.__wpdSig = sig;
+    panel.textContent = "";
+
+    /* ---- 顶：preset_index / 当前标题 ---- */
+    const head = document.createElement("div");
+    head.className = "wpd-head";
+    const headerRow = rows.find((r) => r.kind === "header");
+    head.textContent = headerRow
+      ? `当前模式：${getPresetName(headerRow.activeKey)}`
+      : "预设浏览器 / Preset Browser";
+    panel.appendChild(head);
+
+    /* ---- 中：列表（flex:1，只在内部滚） ---- */
+    const list = document.createElement("div");
+    list.className = "wpd-list";
+
+    for (const row of rows) {
+      if (row.kind === "divider" || row.kind === "header" || row.kind === "toolbar") continue;
+
+      if (row.kind === "pager") {
+        list.appendChild(buildDomPager(node, row));
+        continue;
+      }
+
+      const line = document.createElement("div");
+      line.className = `wpd-row${row.child ? " wpd-child" : ""}${row.selected ? " wpd-sel" : ""}`;
+      line.title = row.label;
+
+      const exp = document.createElement("span");
+      exp.className = "wpd-exp";
+      exp.textContent = row.hasChildren ? (row.expanded ? "▾" : "▸") : "";
+      if (row.hasChildren) {
+        exp.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const root = rootKeyOf(row.key);
+          node.__wpsExpanded = node.__wpsExpanded || {};
+          node.__wpsExpanded[root] = !node.__wpsExpanded[root];
+          refreshPresetWidgets(node);
+          app.graph?.setDirtyCanvas(true, true);
+        });
+      }
+
+      const label = document.createElement("span");
+      label.className = "wpd-label";
+      // 序号前缀：值就是 row.key（父 "0" / 子 "0.1"），与画布自绘版同源；
+      // 子行名字前保留 "└ "，和旧界面 L7896 的观感一致。
+      const idx = document.createElement("span");
+      idx.className = "wpd-idx";
+      idx.textContent = String(row.key ?? "");
+      label.textContent = (row.child ? "\u2514 " : "") + row.label;
+
+      line.appendChild(exp);
+      line.appendChild(idx);
+      line.appendChild(label);
+
+      // 行尾状态点（每一行都有）：暗红=未记录 / 黄=待记录 / 绿=已记录
+      const sc = STATE_COLORS[row.state] || STATE_COLORS[STATE_UNRECORDED];
+      const sdot = document.createElement("span");
+      sdot.className = "wpd-sdot";
+      sdot.style.background = sc.dot;
+      sdot.title = sc.label;
+      line.appendChild(sdot);
+
+      if (row.missing > 0) {
+        const dot = document.createElement("span");
+        dot.className = "wpd-dot";
+        dot.title = `缺少 ${row.missing} 个节点，点击查看`;
+        dot.addEventListener("click", (e) => {
+          e.stopPropagation();
+          showMissingNodesDialog(node, row.key);
+        });
+        line.appendChild(dot);
+      }
+
+      line.addEventListener("click", () => {
+        const now = Date.now();
+        const lastAt = node.__wpsPanelLastClickAt || 0;
+        const lastKey = node.__wpsPanelLastClickKey;
+        node.__wpsPanelLastClickAt = now;
+        node.__wpsPanelLastClickKey = row.key;
+        if (lastKey === row.key && now - lastAt <= 320) {
+          promptRenamePreset(node, row.key, null);
+          return;
+        }
+        // 点父模式：切过去并顺带展开子模式（与画布行点击同语义）
+        if (!isChildKey(row.key) && listChildKeys(row.key).length) {
+          node.__wpsExpanded = node.__wpsExpanded || {};
+          node.__wpsExpanded[row.key] = true;
+        }
+        switchPreset(node, row.key);
+      });
+
+      list.appendChild(line);
+    }
+
+    /* 分页条只在多页时画（与画布自绘版同源：模型只在 totalPages>1 时 push pager 行）。
+       之前这里无条件补画一条，导致只有一个预设也出现「第 1 / 1 页」+ 点了没反应的死按钮。 */
+    panel.appendChild(list);
+
+    /* ---- 底：带色按钮区（文档流排在列表下方） + 状态行 ---- */
+    const foot = document.createElement("div");
+    foot.className = "wpd-foot";
+    const hideCrud = !!ensureStore()?.options?.hideCrudButtons;
+
+    /* 「记录当前」按钮的三态色（暗红/黄/绿）一直在 RECORD_BUTTON_STATES 里，
+       但 WIDGET_BUTTONS 那条没有 color 字段，下面统一写 spec.color || "" 就变成
+       浏览器默认灰、文案也永远停在「记录当前」。这里单给它接上状态源（与画布自绘
+       版 updateRecordButton 同一个取值函数），其它按钮走原逻辑不动。 */
+    const recordState = headerRow
+      ? headerRow.state || STATE_UNRECORDED
+      : computePresetState(currentKeyOfNode(node));
+    const recordSpec = RECORD_BUTTON_STATES[recordState] || RECORD_BUTTON_STATES[STATE_UNRECORDED];
+
+    for (const spec of WIDGET_BUTTONS) {
+      /* 清爽模式＝只留预设列表＋分页（2026-12-31 用户拍板）：整排带色按钮全收起，
+         点底部「展开工具栏」才回来。 */
+      if (hideCrud) continue;
+      const isRecord = spec.id === "record";
+      const fill = isRecord ? glowingRecordColor(recordState, recordSpec.color) : spec.color || "";
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `wpd-btn${spec.id === "delete" ? " wpd-danger" : ""}`;
+      btn.dataset.wpdBtn = spec.id;
+      if (isRecord) btn.dataset.wpdState = recordState;
+      btn.style.background = fill;
+      btn.style.color = isRecord ? recordSpec.textColor : spec.textColor || "";
+      btn.style.borderColor = fill;
+      btn.title = spec.title || spec.name;
+      btn.textContent = isRecord ? recordSpec.name : spec.name;
+      btn.addEventListener("click", () => {
+        try {
+          spec.run(node);
+        } catch (error) {
+          console.error(`[${EXTENSION_NAME}] 按钮 ${spec.id} 执行失败`, error);
+        }
+        refreshPresetWidgets(node);
+        app.graph?.setDirtyCanvas(true, true);
+      });
+      foot.appendChild(btn);
+    }
+
+    const status = document.createElement("span");
+    status.className = "wpd-status";
+    const hsc = headerRow ? STATE_COLORS[headerRow.state] || STATE_COLORS[STATE_UNRECORDED] : null;
+    status.textContent = headerRow
+      ? `状态：${hsc.label}` +
+        `${headerRow.activeMissing ? ` · 缺 ${headerRow.activeMissing} 个节点` : ""}` +
+        ` · 快捷键 ${config.hotkey || "关"}`
+      : "";
+    foot.appendChild(status);
+
+    /* 清爽 / 完整模式收起入口（画布版画的是圆形开关，这里等价的整行按钮）。
+       动作沿用既有 toggleCompactMode，不新造逻辑。 */
+    const compactBtn = document.createElement("button");
+    compactBtn.type = "button";
+    compactBtn.className = "wpd-btn wpd-compact";
+    compactBtn.textContent = hideCrud
+      ? "清爽模式 · 点它展开工具栏"
+      : "完整模式 · 点它收起工具栏";
+    compactBtn.title = `${compactBtn.textContent}（快捷键 ${config.hotkey || "关"}）`;
+    compactBtn.addEventListener("click", () => {
+      try {
+        toggleCompactMode(node);
+      } catch (error) {
+        console.error(`[${EXTENSION_NAME}] 切换清爽/完整模式失败`, error);
+      }
+    });
+    foot.appendChild(compactBtn);
+
+    panel.appendChild(foot);
+    syncDomPanelPosition(node);
+  } catch (error) {
+    node.__wpsDomPanelBroken = true;
+    console.warn(`[${EXTENSION_NAME}] DOM 面板渲染失败，已回落画布自绘`, error);
+    disposeDomPanel(node);
+  }
+}
+
+function disposeDomPanel(node) {
+  const panel = node?.__wpsDomPanel;
+  const grab = node?.__wpsDomGrab;
+  if (!panel && !grab) return;
+  try { panel.remove(); } catch (error) {}
+  try { if (grab) grab.remove(); } catch (error) {}
+  node.__wpsDomPanel = null;
+  node.__wpsDomGrab = null;
+}
+
+/* 位置跟随：拖节点 / 平移缩放画布时，面板贴着节点左上角走。
+   每帧只做一次 getBoundingClientRect + 写 left/top（尺寸不写 ⇒ 不重排）。 */
+let domPanelSyncOn = 0;
+
+function ensureDomPanelSync() {
+  if (domPanelSyncOn) return;
+  if (typeof globalThis.requestAnimationFrame !== "function") return;
+  const tick = () => {
+    domPanelSyncOn = globalThis.requestAnimationFrame(tick);
+    try {
+      if (!config.panelDomOverlay) return;
+      for (const n of allPresetNodes()) syncDomPanelPosition(n);
+    } catch (error) {
+      // 跟随失败不影响画图，下一帧再来
+    }
+  };
+  domPanelSyncOn = globalThis.requestAnimationFrame(tick);
+}
+
 function panelWidgetHeight(node, width) {
   // 被快捷键收起时，节点只剩标题栏
   if (node?.__wpsPanelHidden) return 0;
 
+  // DOM 浮层模式：节点不再为面板长高（面板挂在 body 上）
+  if (domPanelActive(node)) return 0;
+
   const rows = node.__wpsPanelRows || [];
-  return panelHeightOf(rows);
+  // 预留槽 = 实际画出的高：drawPanel 套了 scale(f,f)，槽不跟着放大，
+  // 下一排控件就会被排进放大内容的中段（＝按钮盖住列表）。
+  return panelHeightOf(rows) * panelContentFactor();
 }
 
 function ensurePresetPanelWidget(node) {
@@ -7013,6 +9785,12 @@ function ensurePresetPanelWidget(node) {
     draw(ctx, _node, widgetWidth, y) {
       // 记录本控件自己的画布元素：浮层定位以它为原点，不能用节点坐标
       if (ctx && ctx.canvas) nodeWidgetCanvasEl = ctx.canvas;
+
+      // DOM 浮层模式：面板主体不再画进画布（改由 body 上的 HTML 渲染）
+      if (domPanelActive(node)) {
+        node.__wpsPanelLayout = null;
+        return;
+      }
 
       // 收起状态下不绘制任何内容，节点只剩标题栏
       if (node.__wpsPanelHidden) {
@@ -7148,6 +9926,9 @@ function healNodeLayout(node) {
 function refreshPresetWidgets(node) {
   if (!node || !node.__wpsPresetPanelWidget) return;
 
+  // DOM 模式与原生按钮显隐对账（只在模式切换那一拍干活）
+  syncDomPanelButtons(node);
+
   // 先核对缺失节点，再建行模型 —— 否则行模型拿到的是上一轮的缺失信息，
   // 行尾的暗红点会晚一拍甚至不出现。
   const missingChanged = previewMissingNodes(node);
@@ -7190,6 +9971,9 @@ function refreshPresetWidgets(node) {
   // 再兜一层：把节点底部不该有的空白收掉（正在拖拽/固定的节点会自动跳过）
   fitNodeToContent(node);
   scheduleOverlaySync(node);
+
+  // DOM 浮层模式：这一轮行模型/状态都定下来了，顺手重绘 HTML 面板
+  renderDomPanel(node);
 }
 
 /**
@@ -7205,6 +9989,19 @@ function previewMissingNodes(node) {
 
   let changed = false;
 
+  /*
+   * 【聚焦硬摘不是删除】（2026-12-31 修「待记录 · 缺 223 个节点」）
+   *
+   * 硬摘（wpsParkUntracked / syncFocusHard）是把节点 app.graph.remove() 出去、
+   * 原样存进 graph.extra[PARK_KEY]。于是每轮刷新这里只看 getNodeById 的话，
+   * 任何一条"当前没在用"的记录都会被写成缺 N 个节点 —— 用户报的现象：
+   * 聚焦下切记录 → 底部"待记录 · 缺 223 个节点"；切"全部"再切回就正常，
+   * 因为关掉硬摘会把停放节点全部装回，名单自然清空。
+   * 所以：此刻停在 extra 里的节点＝还在，不算缺失（黄点侧早就用
+   * parkedNodeDiffers 区分了这件事，唯独这里漏了）。
+   */
+  const parkedNodes = parkEnabled() ? (parkStore()?.nodes || {}) : {};
+
   for (const [key, preset] of Object.entries(store.presets || {})) {
     if (!preset?.updated_at || !preset.nodes) continue;
 
@@ -7214,6 +10011,8 @@ function previewMissingNodes(node) {
       // 被排除的节点不该冒红点：它不在记录范围内，缺了也不是"缺失节点"
       if (excludedIds.has(String(nodeId))) continue;
       if (app.graph?.getNodeById?.(Number(nodeId))) continue;
+      // 正停放的节点照样不算缺失（数据在 extra 里，切回去会原样装回）
+      if (parkedNodes[String(nodeId)]) continue;
       const rec = preset.nodes[nodeId] || {};
       // 存下"记录那一刻"的节点名：节点已经从画布上删掉，
       // 只有快照里的名字能告诉用户删的是哪一个
@@ -7777,6 +10576,12 @@ function wpsTickFull() {
 function wpsStartTicker() {
   setInterval(() => {
     try {
+      // 阶段B自愈（v0.14.0）：setup 时画布没就绪、或前端后来重建了 LGraphCanvas
+      // 原型，都会让「排除记录清单」右键菜单丢挂载。每拍检查一次标记，丢了就
+      // 幂等重挂（installExclusionContextMenu 自带 patched 守卫，成本≈一次属性读）。
+      if (!app?.canvas?.constructor?.prototype?.__wpsExcludeMenuPatched) {
+        installExclusionContextMenu();
+      }
       if (typeof document !== "undefined" && document.hidden) {
         tickSkippedHidden += 1;
         return;
@@ -7914,7 +10719,7 @@ try {
   globalThis.__wpsUILog = () => uiLog.map((e) => ({ ...e }));
   globalThis.__wpsUILogDump = () => {
     if (!uiLog.length) {
-      console.log("[comfyui.preset_switch_plus] 界面事件日志是空的（这段时间插件没动过界面）");
+      console.log(`[${EXTENSION_NAME}] 界面事件日志是空的（这段时间插件没动过界面）`);
       return [];
     }
     const rows = uiLog.map((e) => ({ 时间: e.t, 事件: e.kind, 说明: e.detail }));
@@ -7978,6 +10783,47 @@ try {
     setNodeExcluded,
     clearExclusions,
     excludedNodeList,
+    // Ultra 需求2：排除面板的分类切换器（纯函数 + 只读/切换读数）
+    filterExclusionNodes,
+    getExclusionCategory,
+    setExclusionCategory,
+    // Ultra 需求3：设置面板排版顺序回归闸（自定义跳页键必须紧跟每页数量）
+    buildSettingsBody,
+    // 聚焦排除（Ultra 需求6）
+    focusExcludedMap,
+    isNodeFocusExcluded,
+    setNodeFocusExcluded,
+    applyFocusVisibility,
+    syncFocusHard,
+    setFocusModeLocal,
+    dbg,
+    // 功能3「一键清红点」回归入口（v0.14.1）：原先只能靠界面按钮手点，没法自动化验证
+    forgetMissingNodes,
+    forgetAllMissingNodes,
+    STATE_UNRECORDED,
+    STATE_DIRTY,
+    STATE_SYNCED,
+    STATE_MISSING,
+    STATE_COLORS,
+    // 功能4/5 测试入口（v0.13.9）
+    config,
+    loadConfig,
+    overlayScale,
+    installPagerHotkeys,
+    pagerTotalPages,
+    // 功能5「拉远保持大小」测试入口（v0.14.1）
+    canvasScale,
+    zoomFixFactor,
+    panelContentFactor,
+    panelHeightOf,
+    panelWidgetHeight,
+    zoomFixSize,
+    rememberBaseSize,
+    applyZoomCompensation,
+    applyZoomCompensationAll,
+    relayoutNode,
+    setNodePage,
+    listRootKeys,
     exclusionMenuTargets,
     installExclusionContextMenu,
     showExclusionDialog,
@@ -8005,6 +10851,16 @@ try {
     glowingRecordColor,
     mixHex,
     WIDGET_BUTTONS,
+    // DOM 浮层面板（放弃 scale 补偿那一版）测试入口
+    domPanelActive,
+    installDomPanelStyle,
+    ensureDomPanel,
+    renderDomPanel,
+    disposeDomPanel,
+    syncDomPanelButtons,
+    applyPresetIndexVisibility,
+    domPanelScreenPos,
+    syncDomPanelPosition,
     /*
      * 我们用 getter 暴露对话框类，而不是当时那个值。
      *
@@ -9116,6 +11972,7 @@ app.registerExtension({
     nodeType.prototype.onRemoved = function onRemovedPatched(...args) {
       try {
         disposeOverlayButtons(this);
+        disposeDomPanel(this);
       } catch (error) {
         console.warn(`[${EXTENSION_NAME}] overlay cleanup failed`, error);
       }
@@ -9215,6 +12072,8 @@ app.registerExtension({
       installSettingsStyle();
       installOverlayStyle();
       ensureOverlayLayer();
+      installDomPanelStyle();
+      ensureDomPanelSync();
     } catch (error) {
       console.warn(`[${EXTENSION_NAME}] overlay init failed`, error);
     }
@@ -9222,6 +12081,9 @@ app.registerExtension({
     try {
       installHotkey();
       installJumpHotkey();
+      installFocusHotkey();
+      installClearRedsHotkey();
+      installPagerHotkeys();
     } catch (error) {
       console.warn(`[${EXTENSION_NAME}] hotkey install failed`, error);
     }
@@ -9262,4 +12124,3 @@ app.registerExtension({
     );
   },
 });
-

@@ -1,6 +1,6 @@
 [project]
-name = "preset-switch-plus"
-version = "0.12.66"
+name = "preset-switch-ultra"
+version = "0.16.7"
 description = "Save and switch whole-workflow states: node bypass/mode AND widget parameter values, in one click."
 license = { file = "LICENSE" }
 readme = "README.md"
@@ -16,6 +16,6 @@ Documentation = "https://github.com/XWIDE/comfyui-preset-switch-plus/blob/main/R
 [tool.comfy]
 # 发布到 Comfy Registry 时用（https://registry.comfy.org）
 PublisherId = "xwide"
-DisplayName = "Preset Switch Plus"
+DisplayName = "Preset Switch Ultra"
 Icon = "https://raw.githubusercontent.com/XWIDE/comfyui-preset-switch-plus/main/docs/icon.png"
 includes = []
