@@ -1,10 +1,11 @@
-# X-WIDE Preset Switch Plus
+# X-WIDE Preset Switch Plus（Ultra 线 · v0.16.7）
 
 **把整个工作流的状态存成几套预设，点一下整体切换** —— 节点的**开关状态（bypass / mode）**和**参数值（widget）**一起切换。
 
 包含节点里的**所有状态记录**，例如：**模型切换、数值切换、图片导入、布尔值、名称** 等。
 
 支持**子模式**（一个模式下面挂多套子状态）、**缺失节点红点提示**、**清爽模式**、
+**聚焦模式（Ctrl+F：画布只显示当前模式的节点，没用的真摘走）**、
 以及**快捷键一键收起/展开面板**。
 
 > 这是 [CarlMarkswx/comfyui_workflow_preset_switch](https://github.com/CarlMarkswx/comfyui_workflow_preset_switch) 的增强版（GPL-3.0），由 **X-WIDE** 维护。
@@ -18,9 +19,9 @@
 - [English README](README.en.md)
 
 <p align="center">
-  <img src="web/preview.png" alt="X-WIDE Preset Switch 节点面板" width="420">
+  <img src="https://github.com/XWIDE/comfyui-preset-switch-plus/releases/download/v0.16.7/panel-v0.16.7.png" alt="X-WIDE Preset Switch v0.16.7 节点面板" width="420">
   <br>
-  <sub>节点面板：预设列表 · 红点缺节点提示 · 完整/清爽模式 · 操作按钮 · 快捷键</sub>
+  <sub>v0.16.7 节点面板：子模式树 · 黄点待记录 · 分页 · 完整/清爽模式 · 快捷键</sub>
 </p>
 
 ---
@@ -56,13 +57,18 @@
 
 ## 相比原版
 
-| 能力 | 原版 | 本版 v0.12.51 |
+| 能力 | 原版 | 本版 v0.16.7 |
 |---|:---:|:---:|
 | 记录/还原节点 bypass、mode | ✅ | ✅ |
 | 记录/还原 widget 参数值 | ❌ | ✅ |
 | 子模式（一个模式下面挂多套子状态） | ❌ | ✅ |
 | 缺失节点红点提示 + 一键忽略 | ❌ | ✅ |
 | 清爽模式（隐藏操作按钮） | ❌ | ✅ |
+| **聚焦模式（Ctrl+F 只显示当前模式，硬摘没用到的节点）** | ❌ | ✅ |
+| **🔒 聚焦时总显示（关键节点上锁永不摘）** | ❌ | ✅ |
+| **待记录黄点：改动跨页聚合提醒** | ❌ | ✅ |
+| **分页可开可关（默认一次列全）+ Alt+1..9 跳页** | ❌ | ✅ |
+| **排除记录清单（分类切换：全部/聚焦锁定/已排除）** | ❌ | ✅ |
 | **快捷键一键收起/展开 + 自定义 + 冲突提示** | ❌ | ✅ |
 | 节点搜索别名（按 X-WIDE 搜到） | ❌ | ✅ |
 | 预设浏览器 / 改名 / 增删 | ✅ | ✅ |
