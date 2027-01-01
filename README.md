@@ -1,10 +1,11 @@
-# X-WIDE Preset Switch Plus
+# X-WIDE Preset Switch Plus（Ultra 线 · v0.20.8）
 
 **把整个工作流的状态存成几套预设，点一下整体切换** —— 节点的**开关状态（bypass / mode）**和**参数值（widget）**一起切换。
 
 包含节点里的**所有状态记录**，例如：**模型切换、数值切换、图片导入、布尔值、名称** 等。
 
 支持**子模式**（一个模式下面挂多套子状态）、**缺失节点红点提示**、**清爽模式**、
+**聚焦模式（Ctrl+F：画布只显示当前模式的节点，没用的真摘走）**、
 以及**快捷键一键收起/展开面板**。
 
 > 这是 [CarlMarkswx/comfyui_workflow_preset_switch](https://github.com/CarlMarkswx/comfyui_workflow_preset_switch) 的增强版（GPL-3.0），由 **X-WIDE** 维护。
@@ -18,9 +19,9 @@
 - [English README](README.en.md)
 
 <p align="center">
-  <img src="web/preview.png" alt="X-WIDE Preset Switch 节点面板" width="420">
+  <img src="https://github.com/XWIDE/comfyui-preset-switch-plus/releases/download/v0.16.7/panel-v0.16.7.png" alt="X-WIDE Preset Switch v0.16.7 节点面板" width="420">
   <br>
-  <sub>节点面板：预设列表 · 红点缺节点提示 · 完整/清爽模式 · 操作按钮 · 快捷键</sub>
+  <sub>v0.16.7 节点面板：子模式树 · 黄点待记录 · 分页 · 完整/清爽模式 · 快捷键</sub>
 </p>
 
 ---
@@ -56,13 +57,19 @@
 
 ## 相比原版
 
-| 能力 | 原版 | 本版 v0.12.51 |
+| 能力 | 原版 | 本版 v0.20.8 |
 |---|:---:|:---:|
 | 记录/还原节点 bypass、mode | ✅ | ✅ |
 | 记录/还原 widget 参数值 | ❌ | ✅ |
 | 子模式（一个模式下面挂多套子状态） | ❌ | ✅ |
 | 缺失节点红点提示 + 一键忽略 | ❌ | ✅ |
 | 清爽模式（隐藏操作按钮） | ❌ | ✅ |
+| **聚焦模式（Ctrl+F 只显示当前模式，硬摘没用到的节点）** | ❌ | ✅ |
+| **🔒 聚焦时总显示（关键节点上锁永不摘）** | ❌ | ✅ |
+| **聚焦时居中显示使用节点（只动视角，不动节点坐标）** | ❌ | ✅ |
+| **待记录黄点：改动跨页聚合提醒** | ❌ | ✅ |
+| **分页＝页归属制（每条预设记住住哪页）+ Alt+1..9 跳页** | ❌ | ✅ |
+| **排除记录清单（分类切换：全部/聚焦锁定/已排除）** | ❌ | ✅ |
 | **快捷键一键收起/展开 + 自定义 + 冲突提示** | ❌ | ✅ |
 | 节点搜索别名（按 X-WIDE 搜到） | ❌ | ✅ |
 | 预设浏览器 / 改名 / 增删 | ✅ | ✅ |
@@ -184,6 +191,47 @@ git clone https://github.com/XWIDE/comfyui-preset-switch-plus.git
 
 **点面板右侧的「清爽模式」开关**，整条工具栏一起隐藏，只留下预设列表，界面立刻干净。
 再点一下恢复。开关状态会**跟着工作流一起保存**。
+
+---
+
+## 聚焦模式（Ctrl+F）
+
+打开之后，画布只显示**当前这套预设用得上**的节点，其余从图上摘走，一眼看清这条链路。
+
+- **快捷键**：<kbd>Ctrl</kbd>+<kbd>F</kbd>（可在 `⚙ 设置` 里改成别的键）。
+- **真隐藏（硬摘）**：没用到的节点是真从图里摘走，不是调透明度——连线、组框标题一起消失，不留空框。
+- **关掉逐字节装回**：取消聚焦时，摘走的节点连同位置、参数、开关状态一条不少地放回来。
+- **🔒 聚焦时总显示**：给常看的节点（输出预览、总开关）上锁，聚焦永远不摘它。
+- **失效节点跟着一起藏**：被禁用 / 旁路的节点，连同它所在的组框一起摘掉，不再撑着一片空白视图。
+- **没记录过的节点不归聚焦管**：新加的、任何预设都没记过的节点保持可见，不会被误摘走。
+
+### 聚焦时居中显示使用节点（新增设置）
+
+`⚙ 设置` → 勾选 **「聚焦时居中显示使用节点」**（默认关）。
+
+勾上后每次打开聚焦，视图会自动框到「用得到的那一片」正中：包围盒只按**核心集**算
+（控制器 ∪ 当前这套预设记录着的节点），散落在别处、没记录过的节点照样可见但不参与撑框，
+所以不会被几个远处的孤儿节点把画面拉歪。
+
+> ✅ **这项只动视角，绝不动节点坐标。** 改的只是画布的偏移与缩放，节点的 `pos` 一个字节都不写。
+> 关掉勾选、或再按一次 <kbd>Ctrl</kbd>+<kbd>F</kbd>，就回到原来的看法；开过聚焦不会让任何东西挪位置。
+
+---
+
+## 分页与每页数量（页归属制）
+
+`⚙ 设置` 里的 **「每页数量」** 决定一页装几条预设（填 `0` = 一次列全、不分页）。
+
+分页按**页归属制**走，跟你在界面上看到的一致：
+
+- **每条预设自己记住住哪一页**：在第 3 页点 `＋ 预设`，新建的那条就住第 3 页；
+  在第 7 页点 `● 记录当前` 带回的记录也住第 7 页。这个归属跟着工作流一起存盘。
+- **翻页只看归属，永不按容量截断**：第 2 页住着 4 条就显示 4 条，哪怕「每页数量」是 10。
+- **页与页之间不自动挪人，面板也不自动翻页**：想换页得自己翻，不会背着你重排。
+- **满页时新增会被拒绝**，并弹一条提示说清原因（如 `第 9 页已住满 10/10 · 翻到没满的页再新增`）。
+- 分页条常驻显示 `第 X / Y 页 · 本页 n/cap`，装满时标 **已满**。
+- **老工作流零丢失**：没有归属信息的老数据首次打开面板时自动补齐，一条预设都不会少。
+- <kbd>Alt</kbd>+<kbd>1..9</kbd> 直接跳页（可在设置里关掉或改成自定义键）。
 
 ---
 
@@ -359,6 +407,8 @@ Beyond the original, this version adds:
 - **Missing-node badge** — presets remember which nodes they were recorded from. If a node is later deleted, the row shows a red dot: hover for a summary, click for the full type/ID list, with a one-click *"forget this record"* to dismiss it.
 - **Compact mode** — a toggle in the panel hides the whole action toolbar, leaving just the preset list. The setting is saved with the workflow.
 - **Search aliases** — search the node menu for `xwide`, `x-wide`, `X-WIED`, `preset` or `预设`.
+- **Focus mode (Ctrl+F)** — the canvas shows only what the current preset uses: unused nodes are really removed while focus is on (links and group titles too) and put back exactly as they were when it's off. Lock a node with 🔒 to keep it visible. Optional **"center the view on used nodes"** setting frames just the core set (controller ∪ current preset's nodes) — **it moves the viewport only, never node positions**.
+- **Pagination by page ownership** — every preset remembers which page it lives on: add one on page 3 and it stays on page 3. Pages never truncate, shuffle or auto-jump; a full page refuses new presets and tells you why. Old workflows get page info filled in automatically without losing a single preset (`Alt`+`1..9` to jump).
 
 The toolbar is grouped by purpose: *add* (`＋ preset`, `＋ sub-mode`), *record* (`● record current` — highlighted,
 `🗑 delete`), and *navigate* (`◀` `▶`). All overlay controls scale with the canvas.

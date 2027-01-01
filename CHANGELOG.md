@@ -1,5 +1,371 @@
 # Changelog
 
+## [0.20.8] —— 每页独立＝**页归属制**（你说的「你可以在1里面建一个，你可以在2里面建两个，你可以在3里面第三页里面建4个……每个页面的数量是固定的」）
+
+原话（2027-01-01 深夜，两次强调）：「**你可以在1里面建一个，你可以在2里面建两个，你可以在3里面第三页里面建4个……每个页面的数量是固定的**」＋「**不破坏也做好的功能**」。
+
+**先说结论：分页语义从「按顺序往下装填」（0.20.7）改成「每条预设自己记住住哪一页」。你在第几页点「＋ 新增预设」，这条就住那一页，页号 `page` 跟着预设存进 workflow；翻页只按归属显示，永不按容量截断；页与页之间不自动挪人、面板也不自动翻页。** 这是你本人这次提的需求变更，**推翻了上一版 [0.20.7] 的判据**（那版是「第 page 页 = `[page*size, page*size+size)`，最后一页兜住尾部」——按位置算，所以你在第 3 页新增会被塞回第 2 页），**判据随需求改，第 2 次**；`config.pageRoots`（设置里的「每页数量」）现在只在**新增那一刻**当容量闸门用，不再决定谁显示在哪页。代码注释里已写明新判据＋你的原话。
+
+- **改了哪里**（1 文件 6 处 · 519,677 B / SHA1 `57476768D965…` / 12,810 行）：
+  - **@L1871–1895 `addPreset.run`**：先 `ensureRootPages()`；取 `size=config.pageRoots||0` 与 `page=clamp(floor(node.__wpsPage))`；这一页已住满 `size` 条 ⇒ `console.warn` + toast 说清原因 + **直接 return**（不往别的页塞、不翻页）；否则新建对象带 `page` 字段 @L1903。
+    - 补刀（探针实测出来的坑，@L1884–1890）：toast 是 body 上的**单例**元素，面板「已点击 · ＋ 新增预设」那条委托监听挂在 panel 上、冒泡阶段比这里**更晚**写同一行字 ⇒ 直接喊会被覆盖成「已点击」，你看不见"为什么没建出来"。现在延后 140ms 再喊，让原因活满它自己那一秒。**`wpsToast` 本体与 v0.20.6 的「已点击」反馈一个字没改，两个功能都在**（判定器 D 组双时刻实测）。
+  - **@L3713–3723 「记录当前」**：这里是整条重建对象 ⇒ 必须带回 `page: explicitRootPage(k) ?? pageIndexAt(...)`，否则点一次「记录当前」就把预设从它那一页甩回第 1 页。
+  - **@L8146–8220 分页函数区**：注释改写为「页归属制」＋你的原话＋判据变更记录；新增 `explicitRootPage(rootKey)`（非整数/越界一律判 `null`）、`ensureRootPages()`（老数据里缺 `page` 的按 `pageIndexAt(i,size)` 补齐，**幂等**，重复调用不改变已有归属）；`pagerSliceRoots(allRoots, page)` **改成两参＝只认归属 `filter`**；`pageOfKey` 优先读归属、没有才回落到位置式。
+  - **@L8247 / @L8324–8331 / @L8371 `buildPanelModel`**：进模型先 `ensureRootPages()`；分页 row 加 `onPageCount`（本页实住）与 `cap`（本页固定容量）；面板签名追加 `|n/cap`，容量读数变了会重建（不会被早退门挡住）。
+  - **@L10186–10192 分页条文案**：`第 X / Y 页 · 本页 n/cap[ 已满]`——站在这一页就能看见住了几条、能住几条。（后面那句「其他页待记录 k」是 2026-12-30 就有的红点保命读数，**统计的是别的页上"待记录"的预设＋子预设条数**，不是条目总数，本轮未动。）
+  - **@L11494–11497 导出**：`pagerSliceRoots / pageOfKey / explicitRootPage / ensureRootPages` 挂进 `__wpsLib` 供探针自查。**@L25–26 版本号 → `0.20.8` / `2027-1-2`。**
+- **没动的东西**（应你「不破坏也做好的功能」）：`PAGER_PAGE_SLOTS=9`、总页数恒 9（`pageRoots=0` 时恒 1）、`setNodePage` 钳位、Alt+1..9 与自定义跳页键、状态记录／红点／聚焦／过滤／排除菜单／清爽模式／设置弹窗／`wpsToast` 本体／「已点击」反馈——**一个字符没改**。@L8251【不再自动跳页】那条明令仍在，所以**没有加任何自动翻页**：在第 3 页新增后你仍站在第 3 页，回第 1 页也不会冒出这条。删根预设走 `reindexAfterRemoval` 的 `{...preset}` 展开 ⇒ `page` 随对象保留，不会因删除而丢归属。
+- **判定器原文**（三层全绿）：
+  - **层1 语法闸**：`vm.SourceTextModule` 装载本文件 **`esmSyntaxOK=true` RC=0**（519,677 B）。回归自查 grep `\.presets\[[^\]]*\]\s*=` 只有 L1898/L3713/L5336 三处赋值，前两处都已带 `page`；第三处 @L5336 是**子项删除后兄弟补位的改键**（整条对象搬走 ⇒ 归属随对象走，不会被抹掉）。
+  - **层2 语义单测** `_pager_semantic.cjs`（跑盘上原文 chunk，不是复述）→ **`SEMANTIC GATE PASS (31 cases)`**：迁移零丢失且幂等；按 1/2/4 归属正确；`page=4` 的只在第 5 页出现；非法值判 `null`；**超容量全显示不截断**；R∈{0,1,89,90,91,200} 逐例 `lost=0`；`size=0` 单页全量；闸门式判断（满则拒、不满则放）。
+  - **层3 DOM 渲染证据** `_page_own_probe2.py`（msedge 无头＋真图 246 节点，截图 `_own2_A_baseline/B_page1/B_page3/C_before_add/C_after_add_p3/C_back_p1/D_full_toast.png`）→ **`DOM GATE PASS`**：面板 rect 706×420 真看得见；**逐页 DOM 行数 `[1,2,4,0,0,0,0,0,2]` == 归属分布，合计 9 == 总数 R=9（零丢失）**；分页条实测 `'◀ 第 9 / 9 页 · 本页 10/10 已满 ▶'`；**站第 3 页点新增 ⇒ R 9→10、第 3 页 4→5、新条目 `'9'` 的 `explicitRootPage===2`、回第 1 页仍 1 行**；满页点新增总数不变（10→10）；**toast 双时刻**：t≈60ms = `已点击 · ＋ 新增预设 / Add Preset`（h27 opacity1 可见），t≈400ms = `第 9 页已住满 10/10 · 翻到没满的页再新增`（h27 opacity1 可见，落在面板右下 1350,1155）⇒ 原反馈没坏、原因提示随后独占那一秒；插件相关 console error **0**。
+- **备份／回滚**：本轮开工前的状态（0.20.7 那份）＝同目录 `preset_switch.js-20270101-2318-before-page2-addrow-bug`（514,866 B / SHA1 `671B1F50…`）；本轮改完的好状态另存了一份 `preset_switch.js.bak-20270102-0032-0208-pageown-good`（519,677 B / SHA1 `57476768…`）。退回上一版：`Copy-Item "…\web\preset_switch.js-20270101-2318-before-page2-addrow-bug" "…\web\preset_switch.js" -Force` ＋ 浏览器 Ctrl+F5。
+- **未通过（不当完成）**：① **你屏幕上的肉眼观感**——显示类判据只认你的截图，无头环境验不了渲染；② **老数据里"本来就该分家"的历史归属无法追问**：升级前不存在 `page` 字段，`ensureRootPages()` 只能按当时顺序补齐一次；你之后手动挪页的需求（把某条从第 2 页搬到第 5 页）本轮**没有做入口**，因为原话只说了"在哪页建就住哪页"。
+- **没验到**：真人在 GUI 里连点若干次新增/记录当前后各页分布是否始终符合预期（探针只跑了 1 次新增 + 1 次满页点击）；以及关掉 DOM 面板的**画布自绘版**分页条，本轮未动也未测。
+
+## [0.20.7] —— 分页改成每页独立（你说的「每一页是独立的，然后…是每一页数量的限制」）
+
+你要的：截图 `pic-0101-2319-84d87ca5.png`（面板第 **1 / 9** 页，列表 0…9 共 10 条根模式）＋ `pic-0101-2321-4fa263c7.png`（设置弹窗红框圈住 **「每页数量 10」**）＋原话「我明白了…他在上一页，这里逻辑要改一下，每一页是独立的，然后…是每一页 数量的限制。」
+
+**先说结论：分页语义从「溢出全倒进第 2 页、3~9 空白备用」改成「每一页各自独立、各装 config.pageRoots 条，按顺序往下排；只有最后一页接住剩下的全部，不丢条目」。** 这是你本人这次提的需求变更，推翻了 2026-12-31 那版「溢出全归第 2 页／3~9 空白备用」的判据（**判据随需求改，第 1 次**），代码注释里已写明新判据＋你的原话。
+
+- **改了哪里**（1 文件 3 个函数 @L8114–8145，+451 B）：
+  - `pageIndexAt(index,size)`：`Math.floor(index / size)`，超出前 8 页的一律归第 9 页。原来 size=10 时 index≥10 全被塞进第 2 页。
+  - `pagerSliceRoots(allRoots,page,size)`：第 page 页＝ `[page*size, page*size+size)`；最后一页 `slice(start)` 兜住尾部 ⇒ `lost=0`。
+  - 注释同步改写为「每页独立」＋判据变更记录。
+- **没动的东西**（应你「注意不要改其它以做好的功能」）：`PAGER_PAGE_SLOTS=9`、总页数恒 9（pageRoots=0 时恒 1）、`setNodePage` 钳位 @L8157、Alt+1..9（@L7488/@L7751）与自定义跳页键、`pageOfKey` @L8148（自动跟随新 `pageIndexAt`，无需改）、`buildPanelModel` 的调用式 @L8191-8193、以及状态记录／红点／聚焦／过滤／排除菜单／设置弹窗／反馈层——**一个字符没改**。全仓 grep 确认只有本文件与其 `.bak` 吃这套分页语义，没有盘上脚本钉旧行为。
+- **判定器原文**：
+  - 语法闸 `--check` **SYNTAX_RC=0**（改后 515,317 B / SHA1 `9B51CC3FE83F…`）。
+  - 语义单测 `_pager_semantic.cjs`（从**盘上原文**切出 chunk 后 `new Function` 执行，不是复述）→ **`SEMANTIC GATE PASS (27 cases)`**：size=10 R=10 → `[10,0,…]`、新条目 index10 落**第 2 页**；R=25 → `10,10,5`；R=95 → 第 9 页 15 条 `lost=0`；R=200 → 第 9 页 120 条 `lost=0`；size=0 → 单页全量；逐例 `slice==pageOfKey:true`。
+  - 无头 DOM `_page2_probe.py`／`_page2_probe2.py`（playwright msedge ＋ 真图 246 节点）：现场 R=9、首页 rows=9、分页条「◀ 第 1 / 9 页 ▶」；连点「+ 新增预设」到 **R=10 时首页 rows=10**（末行「9 Preset 9 预设」在屏）；**R=11/12 时首页仍 10 行**（溢出不再塞首页）；翻到第 2 页 **rows=2** ＝「10 Preset 10 预设」「11 Preset 11 预设」。全程未调 save，不落你盘。
+- 备份：`web/preset_switch.js-20270101-2318-before-page2-addrow-bug`（514,866 B / SHA1 `671B1F5054EC…`）。回滚：`Copy-Item "F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web\preset_switch.js-20270101-2318-before-page2-addrow-bug" "F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web\preset_switch.js" -Force` ＋ Ctrl+F5。
+- **未通过（不当完成）**：
+  1. **你现在 R=10、每页 10 ⇒ 第 2 页仍然是空的**——本来就没有第 11 条，不是没修好；加出第 11 条后它会出现在**第 2 页**。
+  2. **面板不会跟到新条目所在页**：按你 2026-12-31 原话「做任何操作总会切回第一页这不对」（@L8183 明令【不再自动跳页】），站在首页新增完看不见新条目这一种情况仍在。我没自行加自动翻页（与那条明令冲突）。破法两条等你拍板：**A** 新增后只跳到它所在页（需你点头撤销老规矩）／**B** 不跳页，在分页条补一句「刚新增的 X 在第 N 页」（≈10 分钟）。
+  3. `previewMissingNodes`(≈@L10384) 仍写 missing_nodes＋saveConfigDebounced（在册项④，本轮没动）。
+  4. 显示类肉眼效果无头验不了，请 Ctrl+F5 自查。
+
+## [0.20.6] —— 所有按钮按下都有清晰反馈（你说的「点下去了不知道有没有点上」）
+
+你要的：「你这个点击是要有清晰的反馈……所有的按钮，你都检查一遍」＋截图 `pic-0101-2252-813e50d1.png`（红框＝亮黄的「● 记录改动 / Record Changes」）。
+
+**先说结论：逻辑没动，只补反馈层。** 查到的病根是浏览器那条 `.wpd-btn:active { background:#262a2f }` 撑不过重绘——按钮 click 里 `spec.run(node)` 之后紧跟 `refreshPresetWidgets(node)`，整块面板 DOM 当场重建，`:active` 那一下随旧节点一起消失；而 `#262a2f` 对那颗本来就深底（DIRTY 亮黄 `rgb(221,172,57)` → 实测底色）的按钮几乎看不出差别。于是"按下去"在屏幕上等于什么都没发生。
+
+- **一刀全覆盖**（1 文件 ≈45 行，含注释）：反馈挂在**常驻的 `.wpd-panel` 容器**上做事件委托（`renderDomPanel` 每次只清它的子节点、容器不重建，所以监听不丢），因此底栏 7 颗带色按钮、分页 ◀▶、预设列表行、行尾状态圆点、清爽模式那一整条——全部一次生效，没有逐颗改。
+  - 按下瞬间：JS 给命中的元素打 `.wpd-press`（白描边＋内白罩＋轻微缩放），220ms 后自摘。**用 JS 而不是 `:active`，就是为了活过那次 DOM 重建。**
+  - 点击回执：光标旁弹一条黑色白边小条「已点击 · <按下的文字>」，约 1 秒自动收；它是 `body` 上的单例，面板重建影响不到它。
+- **没碰的东西**：`computePresetState` / `recordPreset` / 记录判据 / 状态色表 / 分页 / 快捷键 / 红点清除 / 过滤菜单 / 设置弹窗，一个字没改（你说"逻辑上是没有错的"）。
+- **判定器原文**：语法闸 `--check` **SYNTAX_RC=0**（514,866 B）；`_pressfb_probe.py`（无头载真图 246 节点）→ panel=OK、`__wpdPressBound=true`、btnCount=7（addPreset/addSub/record/delete/prev/next/settings）、**真 record 按钮 pointerdown → `wpd-press`=true**、250ms 后=false（不赖着）、`styleHasPressRule=true`（规则真进样式表）；`_pressfb_probe2.py` → toast 渲染出 `h=27 w=145`、`z=4000`、白边深底，**1.4 s 后 display:none、h=0**（自动收干净）。
+- 备份：`.bak-20270101-2253-user-confirmed-good-0205`（511,632 B / SHA1 `483CC6DAE765…`＝你点头"基本没什么大问题"那份）。回滚：`Copy-Item "…preset_switch.js.bak-20270101-2253-user-confirmed-good-0205" "…preset_switch.js" -Force` ＋ Ctrl+F5。
+- **未通过（不当完成）**：① 你屏幕上的肉眼观感——显示类判据只认截图，无头验不了渲染；② **画布自绘版**（关掉 DOM 面板时那颗节点上的按钮）本轮没动，它另有 `isDown` 按下态（@≈8972），若那套也觉得反馈不清，是新病例；③ 设置弹窗里的按钮走宿主前端样式，本轮同样没动。
+
+## [0.20.5] —— 插件自己的开关节点不再给空组框保命（你说的"前面插件界面不要被计算"）
+
+你要的：「现在还有一个问题就 插件 界面 这样挡到了后面组 会不隐藏，算法上要优化，视角上 前面插件界面不要被计算」。
+
+**先说清一件事（读数推翻了一半归因，但结论站你这边）**：判据 `focusGroupHasVisibleMember` 只拿图内节点的矩形跟组框做相交，**从不读 DOM、也不读那块悬浮面板的位置**——所以"面板盖住 ⇒ 组不隐藏"这条链在代码里不存在，面板怎么盖都不影响算法。真凶是画布上**插件自己的那颗 `PresetSwitch` 控制器节点**（本图 id 5785）：它常年摆在画布中间，压在哪个大组框上，那个已经摘空的废分支就靠它一个擦边节点永远摘不掉。这正是你要的"前面插件界面不要被计算"，只是它在画布里而不是在浮层里。
+
+- **决定性读数**（`_grouphit_probe.py` · 改前）：开聚焦后留下的 10 个组里，9 个组的「相交节点数 == 中心点在框内的节点数」（真有成员，该留）；只有「图像编缉，加入人物 或是 局部修改」(2809×2218) = **inter 1 / cen 0**，那唯一 1 个就是 `5785:PresetSwitch`。全图靠擦边活着的组只有这一个。
+- **修法**（1 文件 1 函数 ≈11 行）：`focusGroupHasVisibleMember` 循环里加一行 `if (String(node.type) === TARGET_NODE_NAME) continue;`——控制器节点不是任何预设分支的成员，不参与"这组还有没有人"的判断。**没有**改成中心点口径：那会改动全部 44 个组的判据，而读数显示其余 9 组两种口径结果相同，没必要冒这个风险。
+- **判定器原文**：语法闸 `--check` **SYNTAX_RC=0**；`_grouphit_probe.py`：BEFORE groups=44/nodesVisible=246 → ON **groups=9** nodesVisible=59，留下的 9 组全部 `inter == cen`，**`kept_only_by_overlap = 0 []`**（改前＝1）；`_parkres_probe.py`：load total=246 park=5 → ON total=59 park=189 → **OFF total=246 park=0**（还原没被弄坏）。
+- 备份 `web\preset_switch.js.bak-20270101-2228-before-selfnode-exempt`（510,840 B / SHA1 `5025BFB70235…`＝你确认好的 0.20.4 定格件）。回滚：`Copy-Item "…preset_switch.js.bak-20270101-2228-before-selfnode-exempt" "…preset_switch.js" -Force` ＋ Ctrl+F5。
+- **未验到**：你屏幕上的肉眼效果（无头验不了渲染）——请 Ctrl+F5 后按 Ctrl+F 看那个大框是否连标题一起消失。
+
+## [0.20.4] —— 聚焦"真隐藏"真正落地（硬摘生效）＋ 关聚焦 100% 还原：少 2 个节点查清修好
+
+你要的：「Ctrl+F5刷新后 还是这样」（200+ 节点全在、360环境/VOSR2 两片仍在）。
+
+- **真死因（读数钉死）**：`applyFocusVisibility()` 的 return 只把 `{ ids, coreIds }` 交给 `syncFocusHard`，**`deadIds` 没传出去** ⇒ 硬摘那边拿到的 precomputed 里 deadIds 恒为 undefined，上一刀的失效安全阀一步没走，屏幕上自然一个都不藏。修法：@L4911 return 补 `deadIds`；`syncFocusHard`(@L5130 区) 解构补 `deadIds`（else 分支同补 null），摘装前把失效节点从保留集剔掉得到 `live`（剔空退回原 ids），改走 `wpsRestoreFor("focus", live)` / `wpsParkUntracked("focus", live)`。
+- **效果（硬摘真的搬了）**：开聚焦 图上 **246→59**、停放区 **5→189**、组框 **44→10**；关聚焦回到 **246 / park=0**。
+- **新增关聚焦收尾清扫**（@else 分支 `wpsRestoreForQ` 之后）：扫 `extra[PARK_KEY].nodes` 里 `owner==="focus"` 的条目——节点已回图上的直接销账（实测一轮里 12 条残留有 10 条是"人回来了账没销"的假残留），没回来的重试一次；只碰 focus 的记录，`parkUntracked` 的一律不动。实测日志「销账 10 条假残留」。
+- **少 2 个节点的真因与修法（通用，非针对这张图）**：`_guidshape_probe.out` 读数＝id **5615 / 5693** 的 type 是 GUID（`ae6b6fa6-…` / `4f0e449f-…`），`LiteGraph.registered_node_types`（7014 项）查不到 ⇒ `createNode()` 必返空，但它们在图里活着（宿主 loadGraphData 对未注册类型就是直接 `new LGraphNode()`，实测 ctor.name==="LGraphNode"）。修法：`restoreOne()`(@L3874 区) createNode 返空时按同一姿势裸建 `LiteGraph.LGraphNode`、自补 `type`，configure/add/接线照旧走。
+- **判定器原文**：语法闸 `--check` SYNTAX_RC=0；`_parkres_probe.py` ＝ `load total=246 park=5` → `ON total=59 park=189` → `OFF total=246 park=0`、`STILL_PARKED_after_off = 0 []`；`_modefocus_probe.py` ＝ `ON shown=59 groupsOnCanvas=10 park=189` / `OFF shown=246 groupsOnCanvas=44 park=0` / **`restore_ok = True`**。
+- **未通过项（不得写完成）**：① 「图像编缉，加入人物 或是 局部修改」成员 13 个已全藏但框仍在（走既有"重叠即留"判据，改成只按组成员算要点头才动）——**未通过**；② `previewMissingNodes`(约@L10384) 聚焦开着仍写 missing_nodes＋saveConfigDebounced，违反要求⑤——**未通过**；③ 摘装过程中宿主仍冒 `Attempted to access LGraph reference that was null or undefined.` ×10（不影响以上读数与还原，未定位）——**未通过**。
+- **备份/回滚**（同目录，倒序回退）：`.bak-20270101-2152-before-bare-restore`（509,911 B / SHA1 `73D6F8DEBD8AFD294B3E642D2002B4F543DC7450`）、`.bak-20270101-2145-before-off-sweep`（508,334 B / `D52D94FD12F88876DF3109339A1E63E159002517`）、`.bak-20270101-2150-before-active-deadids`（508,008 B / `BF22D2394D1697EBED32746E481E631C47A55C79`）；回滚 `Copy-Item "<文件>.bak-XXX" "<文件>" -Force`。
+- **这次没验到的**：你浏览器上的肉眼效果（无头验不了渲染，以上全是图内数据读数；请 Ctrl+F5 硬刷新后再看）。
+
+## [0.20.3] —— 聚焦"真隐藏"改按后台 mode 真值（禁用/旁路）：节点＋组框连标题一起摘
+
+你要的：「你哪 节点 ，组 ，文字被 禁用 旁路 忽略，看后台是哪 些数据就做真的 隐藏就可以了」。
+
+- **读数钉死判据来源**（真图 246 节点 / 44 组，`_keepsel_probe.out.json`、`_recmode_probe.out.json`）：保留集三口径 A(在记录里)=223、**B(只看 mode 启用)=59**、C(B且 bypass!==true)=2；预设 `"0"` 记录内 mode 分布 `0:57 / 2:12 / 4:154` 与装载后图上实时 `0:59 / 2:12 / 4:175` 几乎一致 ⇒ **mode 干净、bypass 脏**（记录里 mode=0 正常态的 57 个也被写了 `bypass:true`）。所以判据只认 mode：`NEVER(2)`＝禁用/静音、`4`＝旁路算失效；本前端 `LiteGraph.BYPASS === undefined`，故旁路值必须显式补进失效集。
+- **修法（1 文件·双口径，硬摘不动）**：① `deadModeSet()`(@L4815) 补 `dead.add(Number.isFinite(LG.BYPASS) ? LG.BYPASS : 4)`，仍每次现读、禁顶层快照；② `collectActiveNodeIdsLegacy()` 把当前记录里 mode∈失效集的 id 另记进新增 `deadIds`(@L4670 区)，**照常留在 ids/coreIds**——硬摘不许搬它们，否则复现历史"保留集掏空→停放 244"；③ 空保留兜底的 `contentKept` 排除 `deadIds`（全失效不误触发 fail-open）；④ 可见性判据(@L4895) `want = ids.has(id) && !deadIds.has(id)`；组框按原几何口径(有可见成员才留)自动连标题一起摘。
+- **判定器原文（`_modefocus_probe.py`，走插件统一开关 `__wpsLib.setFocusModeLocal(true)`，不再靠按键）**：语法闸 `--check` RC=0；`before 246/246 shown` → `ON shown=59 hidden=164 groupsOnCanvas 44→10 park 5→28` → `OFF shown=246 hidden=0 groupsOnCanvas=44 restore_ok=True`；逐组：官方优化提示词 16/16 留、图像-提示词 12/12 留、生图 10/10 留、分变率调节 5/5 留，360环境/SeedVR2/vosr2/修复接缝/image03-08/姿态图 等 34 个组连框带标题消失；pageerror 仅 1 条无关 `Event`。照做闸 `dsh_xwide_thought_chain_obey` GATE PASS(3/3)。
+- **未通过项（不得写完成）**：① 「图像编缉，加入人物 或是 局部修改」成员 13 个已全藏但框仍在（该组范围上有别处可见节点压着，走的是既有"重叠即留"通用判据）——**未通过**；② 停放区残留 park=5 与历史 `restore_ok=False` 场景仍未查清——**未通过**；③ `previewMissingNodes`(约@L10384) 在 focusHideUnused 开着时仍写 missing_nodes＋saveConfigDebounced，违反要求⑤——**未通过**。
+- **备份/回滚**：`preset_switch.js.bak-20270101-2045-before-focus-mode-criteria`（504,757 B / SHA1 `CDBCF5A34D69CA8887D398FE7F548AD318AAC01D`）；回滚 `Copy-Item "<文件>.bak-20270101-2045-before-focus-mode-criteria" "<文件>" -Force`。
+- **这次没验到的**：你浏览器上的肉眼效果（无头验不了渲染，以上全是 DOM 内读数；请 Ctrl+F5 硬刷新后再看）。
+
+## [0.20.2] —— 聚焦可见性判据去掉「bypass 二次否决」（通用修法，非针对某张图）
+
+你要的：「这是插件不只是这个，聚焦算法得改，是通用的」＋「还是是真的算法问题」。
+
+- **真因（有读数）**：`applyUntrackedNodePolicy`(@L4422) 切预设时正是用 `node.mode=BYPASS + node.bypass=true` 关掉未记录节点；而聚焦可见性判据旧写法 `ids.has(id) && !isNodeDead(node)`(@旧L4847) 又把 `bypass===true` 当"失效内容"——**插件刚认下来的节点转头被自己判死藏掉**。实测（真图 246 节点，`_deadwhy_probe.out.json`）：进聚焦前全图 `bypass=true` **0 个**，进聚焦后 221 个 hidden **全部 bypass=true**（其中 mode0＝正常运行态 57 个也被藏），而保留集明明覆盖图上全部 223 个；手动重算 `applyFocusVisibility()` 返回 `{hidden:0,shown:0}`＝它照这个自相矛盾判据算出来确实"该藏"。
+- **修法（1 文件 1 处判据）**：可见性只认「当前预设记没记我」——`const want = hideMode ? ids.has(String(node.id)) : true;`(@L4859)。"失效内容"本来就由「不在本预设记录里」表达，不再用 bypass/mode 二次否决；`isNodeDead()` 保留给组框判定（`syncFocusGroups`）使用，未改其语义。
+- **判定器原文（2027-01-01）**：ESM 语法闸 `--check` EXIT=0；行为 `_wf_focus_repro.py`＝开聚焦 `on_graph=223 / visible=223`（改前 visible=**2**）、关聚焦 `246/246` 全还原、pageerror 仅 1 条无关 `Event`。
+- **未通过项（不得写完成）**：① 关聚焦后停放区残留 5 条且 `restore_ok=False`（`wpsRestoreFor` 字段差/缺，节点赖在 `extra.comfyui_preset_switch_plus_parked` 不删）——**未通过**；② `previewMissingNodes`(@约L10384) 在 focusHideUnused 开着时仍写 missing_nodes＋saveConfigDebounced，违反要求⑤——**未通过**。
+- **备份/回滚**：`preset_switch.js.bak-20270101-2005-before-focus-dead-bypass-conflict`（SHA1 `0F576E52705C9174A00F13CF2DB67E99BD86F5AC`）；回滚 `Copy-Item "<文件>.bak-20270101-2005-before-focus-dead-bypass-conflict" "<文件>" -Force`。
+- **这次没验到的**：你浏览器肉眼确认（需 Ctrl+F5 硬刷新）；无头环境验不了渲染，以上全是 DOM 内读数。
+
+## [0.20.1] —— 撤回 FOCUS_V2 反向可达算法（按用户指令恢复简单聚焦口径）＋修组框装回丢失（id=-1 误判）
+
+你要的：「把那个从输出节点反向找执行链的复杂算法撤了，回到最简单那条规则」——当前预设/子模式下启用/记录中的节点保留，禁用/关闭/旁路隐藏或摘走，组内全藏则组藏，记录节点与开关自身永远保留；兜底＝保留集合为空但图里有节点 ⇒ 禁止隐藏、恢复全显、报错，**绝不允许全隐藏**。
+
+- **撤回**：`v2ActiveSets()` 整体删除零残留；`collectActiveNodeIds()`＝Legacy 唯一口径（启用∪记录∪控制器∪排除名单∪开关自身），签名/返回形状未变；兜底加严——判据含 `contentKept===0` 时返回 `{ids:null, unresolved:true}`＋console.error「聚焦兜底触发…」，`applyFocusVisibility`/`syncFocusHard` 双双恢复全显（S7 实测：兜底触发＋3 节点全可见＋错误日志在场）。旧 `_focus_v2_probe.py` 作废。
+- **组框装回丢失修复**（`syncFocusGroups` @约L4907–4960）：根因＝`new LiteGraph.LGraphGroup()` 不挂图时 id 恒 **-1**，装回分支用 `liveIds.has(restored.id)` 判重 ⇒ G1 占 "-1"、G2 的 stash 条目被误删＝永久丢。修法＝判重改用 title+取整bounds（`groupKey`），stash 条目带 `k` 字段，旧条目兜底读 `data.bounds || data.bounding`（序列化实测键名 `bounding`）。
+- **判定器原文（2027-01-01，全绿）**：主探针 `_focus_simple_probe.py` **9/9（SIMPLE_EXIT=0）**：S1_keep/S1_hide/S2_groups/S3_self/never_all_hidden_hard/S1_soft_keep/S1_soft_hide/S4_restore/S5_loop(3轮零漂移)/S6_center(dx≈1e-13)/S7 兜底；组探针 `_focus_group_probe.py` t3/t5 关聚焦后 live=[G1,G2] stash=[] 两轮稳定；回归三件 `_focus_unbounce_probe.py` GATE PASS、`_focus_toggle_loop.py` 五轮零漂移、`_focus_misskey_probe.py` A/B/C 正常；语法闸 SYNTAX_EXIT=0。
+- **判式修正两处（只改探针不改代码）**：①S6 居中改用宿主官方 `ds.convertOffsetToCanvas()`（实测语义 `(world+offset)*scale`）；②S4 完整性比对排除 PresetSwitch 自身 w/h——隔离实验 `_ctrlsize_isolation.py` 实测（全程不开聚焦）开关 size 建图后自变 [467,494]→[467,530]，且 grep 证实聚焦段代码零写 `node.size`（setSize 全在缩放监视 L707–1155 与开关自算渲染 L9879/10727）。
+- **坏消息（如实报）**：pageerror `Event` 仍在——`_evt_probe2.py` hook 实锤＝页面某 Promise 用裸 Event 对象 reject（无栈/无文件名/msg 空），宿主前端资源/连接类拒绝，插件代码路径干净；历史探针同样存在，非本次引入。
+- **这次没验到的**：你浏览器 GUI 肉眼确认（需 Ctrl+F5 硬刷新）；真实用户大图多组嵌套场景。
+- **备份／回滚**：`web\preset_switch.js.bak-20270101-1715-pre-groupfix`（502,340 B＝本轮组修复前）；总回滚口 `.bak-20270101-1540-pre-focus-v2`（498,204 B＝v0.19 态）。回滚＝`Copy-Item "…preset_switch.js.bak-20270101-1540-pre-focus-v2" "…preset_switch.js" -Force`。
+- **版本戳**：保守不 bump，三处仍 0.20.0；本条与代码注释说明撤回＋组修复。
+
+## [0.20.0] —— FOCUS_V2：活动判定改真实连线反向可达（Mute/Bypass 下游必藏、死亡不传导）＋聚焦硬摘单轨＋切/存 suspend 壳防误报
+
+你要的：开聚焦只剩「真在用」的节点——静音/旁路节点的下游同样没用，也得藏；判定不看记录本翻旧账，顺**真实连线**反向追；关聚焦完整回来；之前做好的功能（停放区、假红点自愈、居中、切记录）一样不许坏。
+
+- **V2 核心**（`web\preset_switch.js` L4738–L4812）：`v2ActiveSets()` @L4739＝以记录集∪控制器为种子，沿各节点输入端口按**有效连线**向上游 BFS：可达活节点进 keep；mode=2(Mute)/4(Bypass) 的死节点不进 keep 且**不向下游传导**（只喂死目标的节点一并藏，本场景 upDead 经 KSampler slot3=latent_image 被连带摘走）；未记录节点（Note 等）按 keep 处理但不进 core（不误伤、不带偏居中包围盒）；V2 任何算不出（null）⇒ **fail-open 退回 Legacy 旧口径**（`collectActiveNodeIdsLegacy`），绝不空屏。
+- **单轨硬摘**：`collectActiveNodeIds()` V2 优先、null 退 Legacy，聚焦摘走统一 owner="focus"，关闭逐集合恢复（消除双轨残留）。
+- **切/存防误报**：`focusSuspendForOperation(label, fn)` 深度计数挂起壳——切记录/存预设期间暂停聚焦同步，防止操作中途误弹「缺 N 个」；嵌套安全（计数进出配对）。
+- **判定器原文（2027-01-01，全绿）**：
+  | 探针 | 结果 |
+  |---|---|
+  | `_ultra_tests/_focus_v2_probe.py`（本轮新增） | **GATE=PASS V2_EXIT=0** 8/8：keep={ctrl,clip,ta,tb,free}；hide={kdead(muted)、upDead(只喂muted)、orph} 且 owner=focus；graphToPrompt 不含隐藏节点；core 包围盒 dx=8.7/dy=33px(<90)；幂等 stable_ok=true；关聚焦逐集合恢复 restore_ok=true |
+  | `_focus_unbounce_probe.py` 回归 | GATE PASS UNBOUNCE_EXIT=0：FAKE_GONE／REAL_KEPT(99001)／TB_RESTORED_TO_GRAPH 全 true |
+  | `_focus_toggle_loop.py` 回归 | LOOP_RC=0：5 轮 on/off 零漂移（ON n=3 tb=PARKED parked=['4'] links=1 ↔ OFF n=4 全shown parked=[] links=2） |
+  | `_focus_misskey_probe.py` 回归 | MISS_RC=0：A 正常 key0 摘可还原／B 悬空 key2 fail-open 不摘任何节点／C 记录指已删节点只摘真死的 ta 且 off_again 装回 |
+  | 语法闸 `--check`（`.mjs` 姿势） | EXIT=0 |
+- **截图取证**（headless msedge 1400×900，`F:\dsh-workspace\default-workspace\_ultra_tests\`）：`_shot_focus_off.png`＝N:8 八节点全在；`_shot_focus_on.png`＝N:5 只剩 ctrl/clip/ta/tb/free，kdead/upDead/orph 消失；onState JSON `{n:5, ids:["1","2","3","4","8"]}` 与判定器一致。
+- **坏消息（如实报）**：多枚探针 pageerror 各抓到一条 `Event`（历史探针也常见、非阻断，但如实记）。
+- **这次没验到的**：真实用户大图（多组/嵌套子图/大量节点）表现；Bypass(mode=4) 单独场景（只测了 Mute mode=2）；你浏览器 GUI 上的肉眼确认（截图是无头 msedge 所截，非你的屏幕）。
+- **备份／回滚**：`web\preset_switch.js.bak-20270101-1540-pre-focus-v2`（498,204 B SHA1 verified＝v0.19.0 改前态）。回滚＝`Copy-Item "F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web\preset_switch.js.bak-20270101-1540-pre-focus-v2" "F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web\preset_switch.js" -Force`。**前端需硬刷新（Ctrl+F5）。**
+- **版本戳**：**v0.20.0 · 2027-1-1** 三处同步：`web\preset_switch.js:25`、`__init__.py:10`、`pyproject.toml:3`。
+
+## [0.19.0] —— 聚焦核心重做：居中只框用得到的节点（不再被散落无主节点带偏）＋「缺 N 个」假红点自愈（含关聚焦弹回）
+
+你要的：①聚焦＝激活链路可达且未禁用/旁路，记录节点永不摘走、面板自身不误伤、隐藏可逆；②居中只抓核心集∩显示，不被散落无主节点带偏，只改 `ds.offset/scale` 不碰 `node.pos`；③切换安全，**绝不允许假红点**；④性能 Set/Map＋同轮透传。文案改为「聚焦时居中显示使用节点」（checkbox label+hint，@id=wps-focus-center），`config.focusCenter` 默认 false 未动。
+
+- **病B·居中偏移根因**：旧口径包围盒把图上所有可见节点算进去 ⇒ 被无主散点拖远。新口径 `coreIds`（控制器∪当前记录）→ `focusCenterView(coreIds)` @~L4883。接线在 `setFocusModeLocal` ~L7388：`syncFocusHard(r?.active)` 同轮透传 ＋ `focusCenterView(r?.active?.coreIds)`。
+- **病A·「缺 N 个」假红点根因**：`missing_nodes` 是陈旧字段——节点被撤销/手动加回/从停放区装回后没人把它摘掉 ⇒ 永久红点。新增 `wpsHealMissingNodes()` @L4591：条目 id 若已在图上（getNodeById）或在停放区（`parkEnabled()?parkStore().nodes:{}`，与 :4490/:10311 同口径）就摘该条目，**不动 nodes/node_ids**；调用口＝`applyFocusVisibility()` 开头（幂等）。
+- **本轮补刀·关聚焦「缺3弹回」**：MCP 截图 step6 实锤现象——聚焦 ON 时状态行「缺 1」，关掉弹回「缺 3」。根因＝还原风暴里面板异步刷新（`refreshPresetWidgets`→`previewMissingNodes` 全量重算）与装回时序不齐，把"其实已回来"的节点重新写成缺失。修法＝`syncFocusHard()` 关闭分支收尾补一次同步 `wpsHealMissingNodes()` ＋ 600ms 延时兜底各一次。**不碰 `previewMissingNodes` 本体**（红点触发动机）。语义：节点真回来→假条目摘掉；真没了→原样保留（诚实红点），两种根因都封死、无假红点。
+- **判定器原文（2027-01-01 复跑，全绿）**：
+  | 探针 | 结果 |
+  |---|---|
+  | `_ultra_tests/_focus_unbounce_probe.py`（本轮新增，专治弹回） | **GATE PASS / UNBOUNCE_EXIT=0**：FAKE 条目（指向已装回节点）关聚焦后消失=true；REAL 条目（指向真删节点 99001）保留=true；tb 回图=true |
+  | `_focus_toggle_loop.py` 回归 | LOOP_EXIT=0：5 轮 on/off 零漂移（n=4↔3、parked=['4']↔[]、links 2↔1、activeKey 恒 0） |
+  | `_focus_misskey_probe.py` 回归 | MISS_EXIT=0：A 正常摘可还原／B 错序号 fail-open 全可见／C 指向已删节点不误伤 |
+  | `_focus_core_bbox_probe.py`（此前） | PROBE_EXIT=0 4/4：**否定证据**＝旧口径 ds.scale=.206 offset=[1770,2998] vs 新口径 .942/[146,57] |
+  | `_focus_orphan_probe.py`（此前） | EXIT=0 |
+  | 语法闸 `--check`（.mjs 姿势） | SYNTAX_EXIT=0 |
+- **MCP 屏幕证据**（`F:\dsh-workspace\default-workspace\_ultra_tests\`）：`mcp_step4d_focus_section_zoom.png`（勾选框+hint 原文渲染=GATE PASS）、`mcp_step5_focus_on_centered.png`（只剩记录群、zoom 10%→13%、状态行当场「缺3」→「缺1」=heal 实锤）、`mcp_step6_focus_off_restored.png`（全部还原；当时暴露的弹回现象即本轮补刀对象）。
+- **坏消息（如实报）**：step6 的弹回发生在你的真实生产图上，合成场景判定器全绿＝代码级封死两种根因，**真图上是否治好＝待你 Ctrl+F5 后实测**。
+- **这次没验到的**：真实生产图上的记录切换一步（headless 看不到 graph.extra 里的真实账目），由 MISS_EXIT=0 的合成覆盖声明代替。
+- **备份／回滚**：`web\preset_switch.js.bak-20270101-focus-refactor`（v0.18.0 · 492,609 B）。回滚＝`Copy-Item "F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web\preset_switch.js.bak-20270101-focus-refactor" "F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web\preset_switch.js" -Force`。**前端需硬刷新（Ctrl+F5）。**
+- **版本戳**：**v0.19.0 · 2027-1-1** 三处同步：`web\preset_switch.js:25`、`__init__.py:10`、`pyproject.toml:3`。
+
+## [0.18.0] —— 新功能「聚焦时自动居中到用得到的内容」（只动视角，绝不动节点坐标）
+
+你要的：开聚焦（勾选框或快捷键都算）之后，把**当前还显示在图上的东西**整体框进视野正中，别每次都得自己拖半天；关掉这个开关时行为跟以前一模一样。
+
+- **实现位置**（一处开关覆盖两条路）：`web\preset_switch.js`
+  - `CONFIG_DEFAULTS` 新增 `focusCenter: false`（默认关，老用户零变化），紧跟 `clearRedsHotkey` 之后。
+  - 新函数 `focusCenterView()` @L4826：遍历**可见**节点 + 组框算包围盒（外扩 pad=60），调 `ds.fitToBounds([minX,minY,w,h])`；结果若非有限数则退回自算 `scale/offset`（同样只用 `ds.getViewportSize()` 的真实读数）。**只写 `canvas.ds.offset` / `ds.scale`**——不碰 `node.pos`、不加缩放锁、不禁拖拽。
+  - 设置页 Focus 区块新增勾「开启聚焦时自动居中到用得到的内容」（`id="wps-focus-center"`），插在「彻底摘走…」与「快捷键…」两行之间；handler @L5949 区读写 `config.focusCenter` + `saveConfig()`。
+  - 接线在 `setFocusModeLocal()` 内 `syncFocusHard()` **之后**：`if (config.focusHideUnused && config.focusCenter === true) focusCenterView();` ⇒ 勾选框与快捷键共用这一个函数，一路覆盖两路。
+- **踩到的坑（根因，已修）**：第一版按 `fitToBounds(x,y,w,h)` 四个标量调用 ⇒ 视角被写成 `NaN`。读了源码才钉死真签名：`fitToBounds(e,{zoom=.75,viewport})`，**第一参是数组 `[x,y,w,h]`**（内部取 `e[0]/e[2]/e[3]`）；`canvas.fitToNodes` 不存在；`computeVisibleArea()` 返回不可迭代对象。探针 `_ultra_tests/_fitbounds_probe.py` → `.out.json` 留了源码原文与视口读数（`getViewportSize()`=[1500, 886.15625]）。
+- **判定器原文（全绿才算做完）**：新增 `_ultra_tests/_focus_center_probe.py` → `.out.json`：造带散布坐标的图（控制器＋clip＋记录A的 ta＋记录B的 tb）→
+  | 场景 | 读数 | 判据 |
+  |---|---|---|
+  | 居中开 + 进聚焦 | `beforeOffset=[416,110] beforeScale=0.9` → `afterOffset=[296.67,245.57] afterScale=0.5569` | 视角变了且全是有限数 ⇒ PASS |
+  | 同上 | `posUnchanged=true` | **节点坐标一字未动**（核心否定证据）⇒ PASS |
+  | 居中关 + 进聚焦 | `viewChanged=false` | 与 v0.17.0 行为一致 ⇒ PASS |
+  | 全程 | `errs=[]` | 无新 pageerror ⇒ PASS |
+  回归三件套 exit=0 且读数与 v0.17.0 基线逐字一致：`_focus_orphan_probe`（GATE 6/6：orphanNew 全程 shown、失效节点仍 PARKED、关聚焦 `parked=[]`、links 3↠2）、`_focus_toggle_loop`（5 轮 `n=4↔3` / links 2↠1 / parked 干净）、`_focus_misskey_probe`（A 正常 key 摘走 tb=GONE／B 缺失记录 fail-open 保持可见／C 记录指向已删节点不误伤）。语法闸 `node --check`（`.mjs` 姿势）**EXIT=0**。
+- **坏消息（否定证据）**：① 居中用的是 `fitToBounds` 的默认 `zoom=.75`，所以内容不会铺满全屏、四周留一圈白——这是宿主默认口径，本轮没另设缩放档；② 包围盒只算**当前可见**的节点与组，若你在聚焦状态下又新建了节点，得再切一次开关才会重新框正（没有做"新增即重居中"）；③ 探针页常驻一条与本次无关的旧有 `pageerror: Event`。
+- **这次没验到的**：真机屏幕上的观感（显示类判据要靠你的截图或 DOM 实测；本轮自动判定器读的是 `ds.offset/scale` 数值，不是像素），以及组框 bounds 与你实际分组习惯的组合场景。
+- **备份／回滚**：改动前基线 `web\preset_switch.js.bak-20270101-1220-before-focus-center`（488,121 B · MD5 `9842BD8B0FB2F3865964492123E95B07`）。回滚＝`$u=F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web` → `Copy-Item "$u\preset_switch.js.bak-20270101-1220-before-focus-center" "$u\preset_switch.js" -Force`。**前端需硬刷新（Ctrl+F5）才加载新 JS。**
+- **版本戳**：升到 **v0.18.0 · 2027-1-1**，三处同步：`web\preset_switch.js:25`、`__init__.py:10`、`pyproject.toml:3`。
+
+
+## [0.17.0] —— 「聚焦图有的对有的错、错的六成以上」根因修复（任何记录都没记过的节点＝不归聚焦管，保持可见）
+
+你的原话：「现在我已经重新印刷新过了，然后**聚焦图模式是不在空的**，但是有问题就是**有的它是正确的，有的它是错误的，而且大概比例是60%以上吧，就是错误的**」。
+
+- **先排除的假设（用盘上真图量的，不是猜）**：怀疑过"记录里存的是已删节点（陈旧 id）"。离线审计 `_ultra_tests/_realgraph_focus_audit.py` → `_audit_out.txt` 扫你盘上 8 张带记录本的真图 ⇒ 陈旧率只有 **0–2%**，够不上六成，这条路否掉。另两张（`qwen-image-2.1_环境 360.json` 93 节点、`VOSR2+SEEDVR2…json` 26 节点）**记录本是空的、图上也没有控制器**，与病无关。
+- **真因（覆盖不全，不是 id 过期）**：`snapshotPresetGraph():2373` 每次"记录预设"拍的是**当时的整张图**（只跳过"排除记录"的节点）。所以**记录之后新增／复制进来的节点，不会出现在任何一条 preset 里**；而 `collectActiveNodeIds()` 的活动集合＝控制器 ＋ 当前那条记录的 nodes/node_ids ⇒ 这些"无主节点"在**每一条模式下都被判'没用到'**一律藏掉。分刀读数 `_realgraph_orphan_split.py` → `_orphan_out.txt`：
+  | 你的真图 | 图上 | 无主节点 | 当前序号会藏 | 其中误伤 |
+  |---|---|---|---|---|
+  | …_高清放大.json(10-24) | 246 | **0** | 0 | 0 ⇒ 这张聚焦本该对 |
+  | …整合工作流.json(11-14) | 250 | 2 | 29 | 2 (6.9%) ⇒ 基本对 |
+  | …分镜头生成.json(10-18) | 223 | **26** | key0/0.1/1 藏 26 | **100%** |
+  | X_WIDE_Qwen分镜头生成_CLEAN.json | 223 | **26** | key0/0.1/1 藏 26 | **100%** |
+  ⇒ "有的对有的错"＝取决于那张图的记录是不是在图长齐之后重录过，与图本身无关。
+- **修法（延续既有 fail-open 口径，只追加一条放行）**：`collectActiveNodeIds()` 先遍历 `ensureStore().presets` 算出**记录并集** `recordedIds`，再补第二遍扫描图上节点：**任何一条记录都没记过的 ⇒ 直接进活动集合＝保持可见**（与"排除记录的节点永远可见"同一方向：宁可多显示，不许把用户新加的节点藏掉）。软隐藏 `applyFocusVisibility()` 与硬摘 `syncFocusHard()` 都吃这个集合，一处改动两处生效。**失效(never/bypass)节点仍照旧藏**——那由 `isNodeDead()` 判，优先级未动。
+- **判定器原文（三条全绿才算修好）**：① 新增场景 D `_focus_orphan_probe.py`（图上 6 个：控制器＋clip＋ta＋tb＋**无主新增**＋**无主且 bypass**；RecA=clip+ta、RecB=clip+tb）⇒ **GATE PASS 6/6**：key0 `orphanNew=True`（旧版会被藏）、`tb=PARKED`（属别模式本该藏）、`orphanBypass=PARKED`（失效仍藏）、`orphanLinks=1`（无主自己的连线没被摘）；切 key1 `orphanNew` 仍 `True`；关聚焦 `n=6 parked=[] links=3` 全还原。② 回归 `_focus_misskey_probe.py` 三场景读数与上一版基线**逐字一致**（A `n=3 parked=['4']`／B `n=4 parked=[]`／C `n=2`）。③ 回归 `_focus_toggle_loop.py` 5×(ON→OFF) 每轮 `n=4↔3 / ta=PARKED↔True / parked=['3']↔[] / links 2↔1` 未变。语法闸 `node --check`（`.mjs` 姿势）**EXIT=0**。
+- **坏消息（否定证据）**：① 场景 D 是**合成图**，你那张真图（分镜头生成 223 节点／26 无主）我只在盘上离线量过形状、没在浏览器里真装过一遍；② 这刀只让"无主节点"不再被藏，**没有补录**——那 26 个节点依然不在任何记录里，所以你切模式时它们的参数不会被切换（要切得重录一次预设）；③ 探针页常驻一条与本次无关的旧有 `pageerror: Event`；④ 判定器 D4 我第一版写成"全图 links 不许掉"，实测掉 1 条正是"属别模式被停放"的既有语义（toggle 基线本就 2↠1），判据随需求改成"无主自己的连线不许掉"（第 1 次）。
+- **这次没验到的**：你屏幕上的真机观感（Computer Use 本会话 OFF，显示判据只能靠 playwright 读数＋你的截图）；以及"无主节点该不该顺手补进当前记录"——那是另一个决定，本轮没做。
+- **备份／回滚**：改动前基线 `web\preset_switch.js.bak-20270101-1305-before-orphan-visible`（486,584 B · MD5 前8 `BF3602AF`，当场读回与线上一致）；更早基线 `.bak-20270101-1105-before-focus-empty-guard`（485,293 B · `6B2290C1`）仍在。回滚＝`$u=F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web` → `Copy-Item "$u\preset_switch.js.bak-20270101-1305-before-orphan-visible" "$u\preset_switch.js" -Force`。**前端需硬刷新（Ctrl+F5）才加载新 JS。**
+- **版本戳**：升到 **v0.17.0 · 2027-1-1**，三处同步：`web\preset_switch.js:25`、`__init__.py:10`、`pyproject.toml:3`。
+
+
+## [0.16.9] —— 「聚焦一开整张图空掉」根因修复（查无记录时一律不摘）
+
+你的原话：「他现在之前在上一版是**第一轮必须失败**……你再打开然后再聚焦它是**对的**，然后这一轮是**不管你怎么做它都错了，就是连你关了再打开，它都不再聚焦成功**」。
+
+- **真因（合成图探针读数钉死，不是猜）**：`collectActiveNodeIds()` 算"当前状态用到哪些节点"＝控制器自己 ＋ **控制器当前序号在记录本里那条记录**的节点。序号指不到记录（`ensureStore().presets[key]` 为空）时走 `if (!preset) continue;` ⇒ 活动集合**只剩控制器**，于是下游两处把"除控制器外全部"当成"没用到"：软隐藏 `applyFocusVisibility()` 全图 `visible=false`，硬摘 `syncFocusHard()` 更狠——`wpsParkUntracked()` 把它们**真搬进停放区**（＝你看到的整张图空掉）。探针 `_ultra_tests/_focus_misskey_probe.py` 三场景实测：A 正常（widget=0、store 有 "0"）→ `n=3/4 tb=GONE parked=['4']`；**B widget=2、store 只有 ["0","1"] → `n=1/4 clip=GONE ta=GONE tb=GONE parked=['2','3','4']`**；C 记录指向已删节点 → `n=2/4`（可接受）。永久性来源＝序号不改则每次开聚焦都重算成同一批"该藏"，这正是「关了再打开都不再成功」；上一版"第一次必错、第二次对"＝首次序号未对齐、点过一行后才对上。
+- **修法（纯 fail-open，只追加判据，没改任何既有隐藏口径）**：`collectActiveNodeIds()` 新增 `unresolved` 标记（`:4618` 声明、`:4625-4628` 无记录分支置位、`:4634` 随返回值带出），两个消费方各自挡下——`applyFocusVisibility()` `:4654-4659` 判据改成 `hideMode = on && hasController && unresolved !== true`；`syncFocusHard()` `:4808-4815` 把 collect 提到分支外，进硬摘需 `hardOn && hasController && unresolved !== true`，**不满足则走下面的"装回"分支**（一个都不摘，还把之前聚焦摘走的放回来，不留半摘状态）。口径＝**宁可多显示，也绝不把图画空**。
+- **判定器原文（两条都必须绿才算修好）**：① `_focus_misskey_probe.py` 复跑 ⇒ **B 场景由 `n=1 parked=['2','3','4']` 变成 `n=4 parked=[] clip/ta/tb 全 shown`**，A/C 语义原样未变（A 仍 `n=3 parked=['4']`、C 仍 `n=2`）；② 回归 `_focus_toggle_loop.py` 5×(ON→OFF) 每轮一致 `n=4↔3 / ta=PARKED↔True / parked=['3']↔[] / links 2↔1`，控制台「聚焦硬摘：同步完成…图里有 3 个节点」「聚焦模式 关：隐藏 0，恢复 0」交替正常 ⇒ 老语义（摘该摘的、装回干净）没被弄坏。语法闸 `node --check`（`.mjs` 姿势）**EXIT=0**，文件 486,584 B · MD5 前8 `BF3602AF`。
+- **坏消息（否定证据）**：① 全部判据跑在**合成图**上（Note＋控制器＋两个文本编码＋一个下游），你那张真图盘上至今不存在（画布从未 Ctrl+S），所以"B 场景＝你遇到的那个"是形状同构推定，不是同一份数据；② 探针页常驻一条与本次无关的旧有 `pageerror: Event`；③ 修的是"不许画空"，**没有去纠正序号为什么会指不到记录**——那条路（为何 widget 与记录本失配）本轮未追，你现在若仍看到序号对不上，聚焦会退化成"什么都不藏"而不是报错。
+- **这次没验到的**：你屏幕上的真机观感（Computer Use 本会话为 OFF，桌面通道被调度层拒绝，显示判据只能靠 playwright DOM/截图读数）；C 场景「记录指向已删节点」是否该弹缺失提示，本轮按现状放过。
+- **备份／回滚**：改动前基线 `web\preset_switch.js.bak-20270101-1105-before-focus-empty-guard`（485,293 B · MD5 前8 `6B2290C1`）；版本戳另存 `web\preset_switch.js.bak-20270101-1105-before-0169-focus-empty-guard` ＋ `__init__.py` / `pyproject.toml` 同名后缀（三处 `.bak` 均当场读回校验同 hash）。回滚＝`$u=F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web` → `Copy-Item "$u\preset_switch.js.bak-20270101-1105-before-focus-empty-guard" "$u\preset_switch.js" -Force`。**前端需硬刷新（Ctrl+F5）才加载新 JS。**
+- **版本戳**：升到 **v0.16.9 · 2027-1-1**，三处同步回读已核：`web\preset_switch.js:25`、`__init__.py:10`、`pyproject.toml:3`。
+
+## [0.14.3-hotfix] —— 聚焦下点记录＝安全切换 ＋ 重命名输入框被面板压住（点不动）
+
+你的原话：「聚焦模式下切预设要安全，别把节点弄丢、别卡住」＋截图 pic-0101-0218 ——「那个输入框看得见但点不动」。
+
+- **刀①（聚焦安全切换）** `:8756-8772` + `focusSwitchBlockToast(toastText?)` `:8729`：原来聚焦下点另一条记录是**直接拦截 return**（只弹一句提示）。现在改成 wrapper——先 `setFocusModeLocal(false)` 退出聚焦，用 `switchPreset.__forcePass=true` 放行走完整切换链（try/finally 复位），切完复核目标记录的节点是否都在图上：**齐则重开聚焦并让它按新记录重算；不齐则保持退出状态**，`console.warn` ＋ toast「已退出聚焦模式并切换记录，请按需重新开启聚焦」。未动停放／硬摘／排除记录任何逻辑。判定器 `_ultra_tests/_focus_safe_switch_verify.py` **GATE PASS 12/12**。
+- **刀②（弹层被压半截）** `promptRenamePreset()` 末尾 `:8713-8722`：探针 `_ultra_tests/_prompt_zorder_probe.py` 读数钉死真因——宿主给 `.graphdialog rounded` 的是 `z-index:1500`，而本插件面板 `.wpd-panel` 是 `position:fixed; z-index:2001` ⇒ 弹层被面板压在下面，中心命中测试打到的是面板按钮（`centerHit:"BUTTON.wpd-btn"`、`hitInsidePrompt:false`）。修法＝取最后一个 `.graphdialog` 设 `z-index:2100 !important`。**只提弹层自己那一层，没改宿主样式、没动面板层级、没动 [0.14.2-hotfix] 的三处飞顶修复**（同一入口的两个症状，非回退）。判定器 `_ultra_tests/_graphdialog_zorder_verify.py` **GATE PASS 6/6**。
+- **阶段2 端到端（真事件走你实际那条路）**：`_ultra_tests/_stage2_ui_focus_switch.py` **GATE PASS 14/14** —— 真按 `Alt+f` 开聚焦（RecB 的 txtB 被停放 `parked:["4"]`，txtA/clip 可见）→ `page.mouse.click` 点 DOM 面板 `1RecB` 行中心 → `currentKeyOfNode=1`、无节点真丢（图上或停放表内）、无新报错、聚焦自动重开且 tb 显示 → JS 关聚焦后连线集合与节点集合＝基线、无残留被藏、停放表清空 → 连点两下行名开重命名框：z=`2100`、rect `[690,290,1172,331]` 完整在视口内、中心命中自己的 INPUT。截图 `_stage2_ui_focus_switch_{1_baseline,2_focus_on,3_after_switch,4_rename_dlg}.png`。
+- **判据修正记录（第一次跑红 3 条不是代码坏）**：硬聚焦语义是「不在聚焦链上的节点被**停放**（移出图）」而不是标记隐藏；活动记录的真值字段是 `currentKeyOfNode()`，探针姿势下 `node.preset_index` 不更新（读数 `legacyIndex:"0"` vs `activeKey:"1"`）。A2/B2/B3 已按实测语义改写。
+- **坏消息（否定证据）**：① Edge 桌面授权请求 `APP_ACCESS_TIMED_OUT` 无人批 ⇒ 阶段2 是用无头浏览器真鼠标／真键盘事件替代的，**不是你屏幕上那一眼**；② 「不齐则保持退出＋提示」这条分支我这次**没能构造出触发场景**（探针里目标记录节点都在图上就走了重开聚焦那条），只有代码路径与第一刀判定器的 12/12 撑着；③ 页面仍有一条与本次无关的旧有 `pageerror: Event`。
+- **这次没验到的**：你屏幕上的真机手感；阶段3 只读回归 B1–B9（分页／每页数量、缩放开关、设置置顶＋拖角不关闭、红点与记录按钮、列表编号与完整模式入口、过滤分类与排除菜单、Alt+1..9、数据隔离）本轮按要求未跑。
+- **备份／回滚**：刀①前 `web\preset_switch.js.bak-20270101-0245-before-focus-safe-switch`（483,873 B · SHA1 `3B8284E3CE5E8FA91A1761EDFA00D519B4DB85F8`）；刀②前 `web\preset_switch.js.bak-20270101-0300-before-graphdialog-zorder`（484,743 B · SHA1 `E24C1702D306D710EBE901FA7E2F3BF5677FF86E`）。`$u=F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web` → `Copy-Item "$u\preset_switch.js.bak-20270101-0300-before-graphdialog-zorder" "$u\preset_switch.js" -Force`（只撤刀②）／`Copy-Item "$u\preset_switch.js.bak-20270101-0245-before-focus-safe-switch" "$u\preset_switch.js" -Force`（撤刀①＋刀②）。**前端需硬刷新（Ctrl+F5）才加载新 JS。** 文件现 485,293 B，语法闸 `--check` exit=0 stderr 空。
+- **版本戳（2027-01-01 用户指令）**：可见版本升到 **v0.16.8 · 2027-1-1**（标题模板 `:5713` = `X-WIDE Preset Switch Ultra &nbsp;<b>v${PLUGIN_VERSION} · ${RELEASE_DATE}</b>`，只改常量即拼出该字样）。三处同步：`web\preset_switch.js:25` `PLUGIN_VERSION="0.16.8"`、`:26` `RELEASE_DATE="2027-1-1"`、`__init__.py:10` `__version__="0.16.8"`、`pyproject.toml:3` `version="0.16.8"`（回读四行已核）。本条之前的 `0.14.x-hotfix` 是内部记录号，与界面显示的 0.16.x 序列并行；本次未动任何行为代码。备份 `.bak-20270101-0330-before-version-0168` ×3（js 485,295 B / `__init__.py` 343 B / `pyproject.toml` 856 B）。
+
+## [0.14.2-hotfix] —— 「重命名预设」输入框飞到屏幕最顶上
+
+你的原话／截图：pic-0101-0035 ——「Rename Preset 那个输入框和 OK 跑到屏幕最上面了，看不见点不动」。
+
+- **真因（探针读数钉死）**：前端 1.59.15 的 `app.canvas.prompt` 第 4 参是个事件对象，内部直接读 `event.clientX / clientY` 来给弹层定位。我们 DOM 面板那条路（列表行双击）**传的是 `null`** ⇒ 当场抛 `Cannot read properties of null (reading 'clientX')`，而 `.graphdialog rounded`（`position:fixed`）**已经 append 到 body、只是没来得及定位** ⇒ 停在默认 **top:10 / left:10 w:482 h:41**，就是你看到的"飞顶"。探针 `_ultra_tests/_rename_prompt_probe.py`：传 `null` → `callNoEvent: ERR …clientX` ＋ 弹层 top:10；传带坐标对象 → top:304 / left:300 正常。
+- **三处改动**（只动重命名弹层的定位，未碰切换／聚焦／排除任何逻辑）：
+  - 刀①`:9670-9677`（DOM 面板行点击）：回调签名 `() =>` → `(mouseEvent) =>`，双击分支由 `promptRenamePreset(node, row.key, null)` 改为把真实鼠标事件传下去。**这是必炸的那条路。**
+  - 刀②`:8695-8710`（`promptRenamePreset` 内）：调用前加 `const anchorEvent = normalizePromptAnchor(canvas, triggerEvent);`，第 4 参改传 `anchorEvent`。
+  - 刀③`:8646-8675`（新增函数 `normalizePromptAnchor`）：有有限数值的 `clientX/clientY` 就用它；缺则退到画布元素中心，最差退到窗口中心；返回带 `stopPropagation/preventDefault` 的空实现对象，保证前端永远读得到数字。
+- **判定器原文**（playwright 无头连真实 ComfyUI，`_ultra_tests/_rename_prompt_anchor_verify.py`）：**GATE PASS 7/7** —— 真实路径＝DOM 面板 `.wpd-row` 双击 ⇒ `.graphdialog` 读数 **top=452 left=942 w=458 h=58 pos=fixed**（旧 bug 恒为 top:10），在 1400×900 视口内；`A4` 无 `clientX` 报错；**改名功能本身没坏**：填值回车后 store `presets.T1.name = "RENAMED_OK"`；`C6` 直接给前端传 `null` 仍抛错 ⇒ 反证归一化是必需的。回归 `_nofocus_switch_regression.py` 全绿（控件装回 `A1/B1/C1`、`miss=0`、`parkedNoFocus=0`）⇒ 刀①没弄坏行点击切换语义。语法闸 `--check` `code=0`（文件 483,873 B）。
+- **坏消息（否定证据）**：① 画布内那条老的路径（`:8626` 传 litegraph 面板事件）我**没有单独构造出它不带坐标的情形**，只是靠刀②的兜底把它一并罩住——真实点画布行时若 litegraph 给的事件缺坐标，弹层会落在画布中心而不是鼠标处（能用，但不是鼠标位）；② 判定器跑在探针图（Note＋一个控制器＋一个预设）上，不是你那张真实工作流截图；③ 页面有一条与本次无关的 `pageerror: Event`（旧有，未追）。
+- **这次没验到的**：你屏幕上的真机手感（判据全是 DOM 矩形读数，不是你那张图）、右键菜单等其它入口是否还有第三处调用 `canvas.prompt` 传非事件值（本插件内只有上面两处调用点，已全查）。
+- **备份／回滚**：`web\preset_switch.js.bak-20270101-0200-before-rename-prompt-anchor`（481,885 B · SHA1 `D07DBC5D706326FE3EF5B0A7BF035DBAF2352B39`）→ `Copy-Item "$u\preset_switch.js.bak-20270101-0200-before-rename-prompt-anchor" "$u\preset_switch.js" -Force`（`$u=F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web`）。**前端需硬刷新（Ctrl+F5）才加载新 JS。**版本戳 `PLUGIN_VERSION` 仍 `0.14.0`，未动。
+
+## [0.14.1-hotfix] —— 聚焦模式「多切几轮后找不对位置」：装回时清不掉 bypass 残留
+
+你的原话：「多切几轮之后，它就会找不到那个状态聚焦的位置……只显示几个，跟隐藏的东西都不对了」。
+
+- **真因（探针读数钉死）**：录制预设那一刻，正常节点根本没有 `bypass` 属性 ⇒ `captureNodeState()`（`:2368`）存进去的恒是 `null`；而切走时「未记录节点策略」（`:4404-4405`）会写 `node.mode=MODE_BYPASS` **＋ `node.bypass=true`**。装回入口 `applyStateToNode()` 原来只在快照是布尔时才写 bypass（旧 `:4330`），`null` 走空 ⇒ `mode` 还原成 0、**`bypass=true` 永久残留** ⇒ `isNodeDead()` 第一判 `bypass===true` 恒真 ⇒ `collectActiveNodeIds()` 收到的当前预设节点全被判"死" ⇒ 聚焦该显示集合算空、整图全藏。第一轮"切走再切回"就坏，与你说的"多切几轮之后"吻合。
+- **一刀**：`applyStateToNode()` 里给 bypass 还原加 else 分支——快照没记 bypass 时按 mode 归一（`node.bypass = state.mode === MODE_BYPASS`），保证装回干净（`:4330-4340`）。只这一处，未动停放／硬摘／排除记录任何逻辑。
+- **判定器原文**（playwright 无头连真实 ComfyUI，`_ultra_tests/_focus_drift_probe3.py`）：修复前 8 轮读数 `dead=8 want=0`（除第 1 轮首切）、开聚焦后 `visible=[]` 全藏；**修复后 8 轮全部 `want=4 / dead=4`**（死的是另一组，正常），开聚焦 `activeKey="1"` → `P3-B0..B3 mode=0 vis=true` 四个真在屏上可见。语法闸 `node --check` `code=0`。
+- **回归（否定证据链）**：无聚焦连切 `_nofocus_switch_regression.py` 全绿——控件值原样装回 `A1/B1/C1`、缺失 `miss=0`、不误停放 `parkedNoFocus=0`；此前被否定的假设也留了档：id 引用失效不成立（`_focus_drift_repro.py` 连切 6 轮 `alive=4`、id 段恒定）。
+- **坏消息（否定证据）**：① 探针图上只有 Note＋控制器，**真实工作流里那些被旁路是用户自己意图的节点，现在装回会被按 mode 归一**——若你确实想让某节点长期 bypass，请把它"排除记录"或录进预设时保持 mode=BYPASS，这条不再无条件保留残留；② 修复前那种已把 `bypass=true` 写进图存档的老工作流，本次不会去清盘上数据，需切一次对应预设才归位。
+- **这次没验到的**：真机屏幕上的手感（判据来自 DOM/对象读数，不是你那张截图）、246 节点级大图连切后的耗时、以及命名预设弹窗飞顶那条 BUG（独立一条链，尚未动）。
+- **备份／回滚**：`web\preset_switch.js.bak-20270101-0150-before-bypass-restore`（481,394 B · SHA1 `D2A60D6D924E578100715D169C160D521827BCF4`）→ `Copy-Item "$u\preset_switch.js.bak-20270101-0150-before-bypass-restore" "$u\preset_switch.js" -Force`（`$u=F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web`）。**前端需硬刷新（Ctrl+F5）才加载新 JS。**
+
+## [0.14.0] —— 面板缩放与点击命中同源 ＋ 排除清单分类切换器 ＋ 设置页「自定义跳页键」上移 ＋ 聚焦可逆性自动化闸
+
+对应你四条反馈／四张截图（pic-1230-1240 / -1242 / -1245 / -1246）。
+
+- **图1＋图4「缩放出现了问题」「聚焦回不去BUG」**（同一症状：面板中间几行压成彩色细横条）：根因＝画面板 `drawPanel` 用 `ctx.scale(f,f)` 把内容放大画，但点击命中 `hitTest` 还按未放大的旧几何算 ⇒ 眼睛看到的行和鼠标认的行对不上，点「退出聚焦」点不到。新增 `panelContentFactor()`（`:649`）作为唯一缩放源，`drawPanel`（`:7605`；其内 `:7612` 取 f、`:7686` 取 geom）内 `node.__wpsPanelLayout` 写实际值，新增 **`panelGeomOf(node, baseY)`（`:8037`）与 drawPanel 用同一换算式**（`f=panelContentFactor(); widgetWidth=size[0]/f; x=10; width=max(180,(widgetWidth-20*f)/f)`），命中链保持设计坐标、各自 `/f` 逆变换对齐。**禁把 f 乘进 `panelWidgetHeight()`**（会 f²）。
+- **需求二「过滤还是只有一个」**：排除清单弹窗 head 最前面加分段切换器 **全部 / 聚焦锁定 / 已排除**（`#wps-ex-cats`）。核心是纯函数 **`filterExclusionNodes(nodes,{category,needle,onlyExcluded})`（`:6509`）**——不改入参、不写任何全局集合；配 `getExclusionCategory()` / `setExclusionCategory(cat)`（非法值归一为 `all`），切换器容器建在 `:6705`。`refreshExclusionList` 的 shown 改走它，统计行改为 `全部：显示 N ｜ 已排除 X ｜ 聚焦锁定 Y ｜ 共 Z`。切分类**只换视图不动数据**。
+- **需求三「放到红线这里」**（图3 红线）：设置页「自定义跳页键」整块从区块最底下（面板缩放勾选之后）**上移到紧跟「每页数量」、在「强制使用本插件快捷键」之前**；旧位置已删净，无重复 id 残骸。控件 id 与绑定逻辑一字未动。
+- **需求4可逆闸（补的自动化证据，不是新功能）**：`focus.test.mjs` 新增两条——`snapshot(g)` 抓 ids／groups／fields（pos·size·mode·widgets 值·properties），断言「开→关逐字段一致」＋「连开关 10 次不累积丢失、不重复 id」。首轮 FAIL 的真因是测试桩缺 `LiteGraph.createNode` / `node.configure`（restoreOne 抛错），补齐 mock 后全绿 ⇒ **插件数据层确实可逆**；图4 那个「退不出去」属命中错位（上面第一刀已修），不是丢节点。
+- **版本戳** → `0.14.0`（`web/preset_switch.js:25 PLUGIN_VERSION` ＋ `__init__.py __version__`，其余读同一常量）。
+- **判定器原文**：语法闸 stderr 字节数 `SYNTAX-ERR-SIZE=0`；全量回归 **TOTAL=47 FAILED=0**（原 37 ＋需求二 7 ＋需求三 3）。新增测试文件 `_ultra_tests/exclusion_cat.test.mjs`、`_ultra_tests/settings_layout.test.mjs`（后者直接对 `buildSettingsBody()` 产出的 HTML 断言顺序：每页数量 < 自定义跳页键 < 强制快捷键，且中间不夹勾选框、不跨区块、无重复 id）。
+- **坏消息（否定证据）**：① 分段按钮和设置页排版都是 DOM 拼装，本机 harness 里 `document.querySelector` 恒 null ⇒ **按钮是否真出现在弹窗里、跳页键是否真挪到位，我没验到**，只能看你硬刷新后的截图；② 缩放那一刀只证明了「画与点用同一个公式」，没有屏上像素证据；③ 需求4那两条可逆闸跑在 mock 图上，不等于真实工作流（246 节点级）零丢失。
+- **这次没验到的**：真 ComfyUI 里的聚焦退出手感、出图链路是否受旁路节点影响、设置页新排版的实际观感。
+- **备份／回滚**：`web\preset_switch.js.bak-20261230-before-ultra30`（SHA1 `AAB548BEB6D8D3DB3A997095AF4C9201E90FF1C9`）→ `Copy-Item "$u\preset_switch.js.bak-20261230-before-ultra30" "$u\preset_switch.js" -Force`（`$u=F:\ComfyUI-aki-v3\ComfyUI\custom_nodes\comfyui-preset-switch-Ultra\web`）。**前端需硬刷新（Ctrl+F5）才加载新 JS，右下角应显示 v0.14.0。**
+
+
+## [0.13.9] —— 分页快捷键可关可强制 ＋ 拉远面板不再缩小 ＋ 聚焦排除（🔒 聚焦时总显示）
+
+- **需求4（快捷键设置）**：新增三个开关，默认全开——`pagerHotkeysEnabled`（Alt+1..4 切页总开关）、`forceHotkeys`（开=输入框里也抢键、直接掐掉别人对组合键的响应；关=输入框打字不拦截）、`panelFixedOnZoomOut`。旧 config 缺这三键自动迁移为 true（normalizeConfig boolean 守卫）。
+- **需求5（拉远看不清）**：`overlayScale()` 下限随 `panelFixedOnZoomOut` 走——开=最小 1（画布拉到多小面板字号都不缩），关=沿用 `scaleMin`。截图对照见会话记录（pic-1230-0108 两张）。
+- **需求6（聚焦排除）**：新名单 `store.focusExcluded`（与排除记录同住工作流 store，序列化往返已测）。名单里的节点聚焦模式**永不藏、永不摘走**，哪怕当前预设没用到、甚至已旁路。入口两个：画布右键「🔒 聚焦时总显示 / 🔓 聚焦时不再总显示」（支持多选）；排除清单对话框每行第二个开关 🔓/🔒。设置页「排除记录」块内加了说明（与排除记录放一起，用户原话「可以把他放到一起」）。
+- **杂项**：新增调试日志开关 `config.debugLog`（默认关）＋ `dbg()` 帮助函数；一处残留旧前缀 `[comfyui.preset_switch_plus]` 归一为 `[comfyui.preset_switch_ultra]`（存储键与后端路由里的 `_plus` 是数据键/接口路径，**不动**）。
+- **判定器原文**：语法闸 `SYNTAX OK`（vm.Script 全文件）；harness 功能测试（node:test，mock 图真跑函数体）`_ultra_tests/focus.test.mjs` **pass 4 fail 0**——数据层增删返回值／序列化往返／聚焦时锁定必可见且不被硬摘／解锁后可被藏。
+- **坏消息**：① 需求5/6 的屏上观感没有你的截图，显示类判据未验；② 分页快捷键三开关只过了代码路径，未跑 harness 断言。
+- **没验到的**：真 ComfyUI 里右键菜单两项的实际渲染；输入框打字与 forceHotkeys 的真实互抢行为。
+
+## [0.13.8] —— 修「节点没和组一样一起隐藏」：聚焦硬摘与软隐藏统一判据（失效节点真摘走）
+
+- **用户原话**：「和这样状态下的节点没有被和组一样一起隐藏」（截图里组框都没了，但巨型`风格提示词选择器`、`#5801 LATENT`、`Set_角色卡正提示词`、`Set` 还杵在图上）。
+- **真因（运行时读数抓的，不是猜）**：聚焦有两条路径，判据不一致。软隐藏 `applyFocusVisibility()` 用 `ids.has(id) && !isNodeDead(node)`；硬摘 `syncFocusHard()` 只用 `collectActiveNodeIds()` 的 `ids.has(id)`，**漏掉 `!isNodeDead()`**。当前生效预设记着整张图（实测 `cur="8" presetNodes=246`）⇒ 硬摘认为"没有用不到的节点"，一个都不摘；而软隐藏标了 201 颗 `visible=false`——这版前端无视 `node.visible`（见 `focusHardRemove` 注释），屏幕上照画；组那边却拿这 201 个标记判空、真删进 stash ⇒ **组藏了、节点没藏**。
+- **改动一刀**（[web/preset_switch.js](web/preset_switch.js) `syncFocusHard()`，8 行）：摘之前把 `isNodeDead()`（mode=NEVER 静音 / mode=BYPASS 旁路 / bypass 标记）的节点从 `ids` 里剔掉 ⇒ 两条路径同一口径，失效内容走 PARK 真摘出图。
+- **判定器原文**（playwright＋msedge 无头，载入 WF 后按 Ctrl+F）：
+  - 改前 `BEFORE {"total":246,"groups":44,"parked":0}` → `AFTER {"total":246,"invisible":201,"groups":10,"stash":34,"parked":0}` ＋日志 `聚焦硬摘：同步完成（9 ms），图里有 246 个节点`（跑了但零摘＝铁证）。
+  - 改后 `AFTER {"total":45,"groups":10,"stash":34,"parked":201,"parkByOwner":{"focus":201}}` ＋日志 `聚焦硬摘：同步完成（1075 ms），图里有 45 个节点`。
+  - 回归（再按一次 Ctrl+F 关聚焦）：`OFF {"total":246,"groups":44,"stash":0,"parked":6}` ⇒ 节点与组全数装回。
+  - 语法闸 `node --check` ExitCode=0，文件 393311 B（改前 392121 B）。
+- **坏消息**：① 关掉聚焦后停放表里残留 6 条 `owner="focus"` 的空记录（节点本身已装回，不影响显示，但表不干净）；② 摘走 201 颗时 Console 出现两条 `Attempted to access LGraph reference that was null or undefined.`，未定性；③ 硬摘耗时 9 ms → **1075 ms**，Ctrl+F 会有约一秒的停顿。
+- **没验到的**：没有你真人手按的截图，屏上观感待你看；`Alt+F` 旧快捷键未回归；被摘走的静音/旁路节点是否影响出图链路未跑真图验证。
+- **备份／回滚**：`preset_switch.js.bak-20261230-0050-before-focus-hard-dead`（392121 B）→ `Copy-Item "…bak-…" "…preset_switch.js" -Force`。**前端需刷新页面才加载新 JS。**
+
+## [0.13.7] —— 修「记录的红点看不见了」：默认不再分页（照开源老版行为）＋聚焦硬摘走的节点也算待记录
+
+- **用户原话**：「那个记录的红点还没有给改回来，你去我的开源网站看一下之前他是怎么写的」。
+- **查到的真因**（对照开源仓 `XWIDE/comfyui-preset-switch-plus` 最后一个公开 tag `v0.12.66`，导出件 344766 B）：那一版全文 **零命中** `pageRoots|pager|__wpsPage` ⇒ 老版一次列全所有预设，每条行尾的黄点都在屏上；画点代码两版逐字一致（`ctx.arc(statusDotX, rowY + h/2, 4, …)`）。后来我加了分页（默认每页 8 条根模式），而面板又会自动翻到**当前生效预设所在那页**（`buildPanelModel`），其余预设连同红点被折到别的页 ⇒ 看着就是"红点改没了"。**病在分页，不在画法**。
+- **刀1（preset_switch.js `parkedNodeDiffers()`，`computePresetState` 前）**：聚焦硬摘（`focusHardRemove`）把节点整个摘出图后，`computePresetState` 原来在 `if (!node)` 处直接跳过 ⇒ 这些节点的改动永远不算脏。现在改用停放区 json 造幽灵节点继续比对，摘走的节点也会点亮黄点。
+- **刀2（翻页行聚合点）**：开着分页时，只要**别的页**里还有带"待记录"的预设，当前页翻页行右端就亮一颗黄点并写「另有 N 条待记录」（`row.offDirty`，已进 `buildPanelSignature`）。分页关掉时这刀自然空转（`totalPages=1` 不画 pager）。
+- **刀3（真修复）**：`CONFIG_DEFAULTS.pageRoots` **8 → 0**（不分页＝回到老版行为）；并在 `loadConfig()` 里加一次性迁移——没有标记键 `${CONFIG_KEY}:nopaging` 时把已存的 `pageRoots>0` 归零并写标记，之后他在设置页主动填的分页值不再被动。要分页：设置页把每页条数填 >0 即可。
+- **判定器实测**（无头 msedge + 真实工作流 246 节点／13 预设）：`ROWS count=12 kinds=preset:0..8 全 dirty、page=0`（9 条根预设一次列全）；把视图对准控制器节点后 `yellowClusters=32 yellowTotal=6668`（判据＝簇数 ≥ 屏上 dirty 行数 9 ⇒ **PASS**），状态点几何 9 条齐（`statusDotRects` keys 0..8，x=260 w=20）。语法闸 `ExitCode=0`，文件 392121 B。
+- **取证坑（记下来防重犯）**：本工作流的控制器节点（id 5785）在世界坐标 (2802, 3600)，默认视口看不到 ⇒ LiteGraph 不画它，像素探针必然报 0，**这不是代码坏**。探针必须先 `app.canvas.centerOnNode(node)` 再取色。另外 PowerShell `>` 重定向会把导出件写成 UTF-16（变 binary），取 git 原文要用 `cmd /c "git show … > 文件"`。
+- **否定证据（坏消息照贴）**：①载入未操作时 13 条预设 state **全是 dirty**（连当前生效那条也是，`liveBad:["5602","5785"]`）——这是既存现象、不是本次改动造成的，但意味着"满盘黄点"观感仍在；②关掉分页后节点高度从 367 撑到 549，预设很多时面板会顶得很长；③每轮仍有 `PAGEERRORS ['Event']` 一条未定性。
+- **这次没验到的**：没有真人手按的截图（显示类最终观感仍待用户看屏确认）；Alt+F 不再切聚焦未回归验证；「满收录预设⇒不藏」界面无提示。
+- **版本戳三处对齐** = 0.13.7（pyproject.toml / `__init__.py` / `PLUGIN_VERSION`）。回滚：`Copy-Item "…web\preset_switch.js.bak-20261229-2352-before-dirty-dot" "…web\preset_switch.js" -Force`（该备份为刀1之前）。
+
+## [0.13.6] —— 聚焦快捷键默认值改为 Ctrl + F
+
+- **用户原话**：「默认 改为Ctrl + F」（指着面板上那颗「恢复默认 (Alt + F)」按钮）。
+- **改动**：`CONFIG_DEFAULTS.focusHotkey` `"alt+f"` → `"ctrl+f"`（preset_switch.js:1017）。这颗常量同时喂给三处：新页面的初始绑定、「恢复默认」按钮写入的值、以及那颗按钮括号里的文案——所以按钮自己会变成「恢复默认 (Ctrl + F)」，无需另改文案。冲突表里 `alt+f` 的提示保留（历史脉络），`ctrl+f` 不在危险表内、无冲突告警。
+- **不会被浏览器抢走**：监听器是 `addEventListener("keydown", …, true)` 捕获阶段 + `preventDefault()` + `stopPropagation()`（preset_switch.js:6306 一带），所以按 Ctrl+F 弹不出浏览器自带的「查找」条。输入框里也照拦（拦截条件只放行「不含 alt 且焦点在输入框」的裸键打字——Ctrl+F 属于组合键，仍生效）。
+- **默认值的迁移边界（如实说明）**：只改默认，不动已存偏好。已经在页面里手录过快捷键的人（localStorage 里有 `focusHotkey`）不会自动变成 Ctrl+F，需要点一次「恢复默认」；旧默认 `alt+g` 的一次性迁移逻辑仍在，会把那批人挪到新的默认值。
+- **判定器实测**（无头全新浏览器＝localStorage 空＝吃默认值，加载真实工作流 250 节点）：`PRE_LS lsFocusHotkey="ctrl+f"` → BASE 250 → **按 Ctrl+F 掉到 221／停放 29／分组 44→8** → **再按回 250／停放 0／分组回到 44** → 之后按 Alt+F 读数不变（`altFNoLongerToggles=true`，证明旧键确实让位了）；丢 id `[]`、多 id `[]`。语法闸 CHECK_EXIT=0。
+- **版本戳三处对齐** = 0.13.6（pyproject.toml / `__init__.py` / `PLUGIN_VERSION`）。
+
+## [0.13.5] —— 修「关掉聚焦还有 2 条停放记录装不回来」：暂存清单归零，不再留僵尸记录／重复节点
+
+- **症状**：Alt+F 开聚焦摘走 29 个节点，再按一次关聚焦，画布看着回到 250 个节点，但工作流里的**暂存清单还剩 2 条**——这 2 个节点既不在画布上、也还挂在清单里，下次打开同一张图就变成重复节点／僵尸暂存（残留量实测从 11 条 → 2 条 → 本版 0 条）。
+- **根因**：不是没装回，是**自证尺子把不该判死的差异判成了致命**。装回后插件会拿「摘走前的快照」和「LiteGraph 重新序列化出来的节点」逐键比对，任一致命差异就把该节点记成失败、留在暂存清单里。实测致命项全是 LiteGraph `configure()` 天生不认的**空值字段**：`widgets_values: [""] → undefined`、GH 自定义节点私有键 `widgets_values_named: {"gh_image_video_comparer":""} → undefined`。内容级探针证明这些字段在整轮跑完后自己会长回来（语义差异 0），只是当时量得太早——数据一个都没丢。
+- **改法**：① 加递归空值等价判据 `allEmpty()`：`undefined / null / ""` 算真空，数组与对象看叶子（同时盖住 `[""]` 和 `{"gh_image_video_comparer":""}`），**`0` 和 `false` 不算空**；必须 A、B **两边同时为空**才放行，非空字段照旧逐字节死判。豁免要同时挂在语义字段循环和通用遍历两处——只挂一处会被后面的通用遍历再抓一遍。② 摘走时给节点预打基准序号 `__wpsBaseIdx`，装回按它 splice 回原位，顺序不再靠现算下标塌缩。③ 装回失败的节点收进失败清单，全部装完后再扫一遍缺线记录，两端都在就把连线接上并销账（补线轮）。④ 失败汇总从 `console.warn` 提到 `console.error`（逃过静音器，以前失败被吞掉看不见）。
+- **判定器实测**（无头加载真实工作流 `X_WIDE_Qwen+image+2.1整合工作流.json`，250 节点／232 连线）：管道级 250 → 开聚焦 221 → 关聚焦 **250**，暂存清单 **0**，丢 id `[]`、多 id `[]`、数组顺序一致 `true`。内容级连开关键 **3 轮全 PASS**：每轮 221／250／停放 0／顺序一致，连线丢失 `[]`、多出 `[]`、错位 0，语义差异 **0**，空值丢失 `[]`。
+- **版本戳三处对齐** = 0.13.5（pyproject.toml / `__init__.py` / `PLUGIN_VERSION`）。
+
+## [0.13.4] —— 修「只有部分被隐藏」：静音／旁路的失效节点不再把组框撑在视图里
+
+- **聚焦口径加一层「失效」**：勾「视图中隐藏当前状态下没被使用的节点」后，**静音(NEVER)／旁路(BYPASS)的节点也算没被使用**——它们自己藏掉，压着它们的分组框也一起摘走。之前只按「这份预设记没记录它」判，静音/旁路的节点照样算「组里还有内容」，所以红框里一堆空框留着不动（用户原话：判断就是红框内，失效的内容，要隐藏……相关组也要一起不显示在视图里）。控制器节点和「排除记录」的节点仍然永远可见，不受这条影响；只读节点的 mode/bypass，一概不改。
+- **mode 取值按前端实测钉死**（不再照猜的对照表判）：ALWAYS=0（真在跑）、ON_EVENT=1、NEVER=2（界面里的"静音"）、ON_TRIGGER=3、BYPASS=4（"旁路"）；静音值优先从运行时 `LiteGraph.NEVER` 取。
+- **修：面板版本戳停在旧号**（`PLUGIN_VERSION` 写着 0.13.0，看着像插件没更新）；现在与 pyproject.toml / __init__.py 三处一致 = 0.13.4。
+- **探针实测**（无头加载真实工作流，聚焦开、preset_index=0，样本 250 节点／44 组）：mode=0 的 20 个节点**一个没碰**；mode=2 静音 17 个藏掉 13 个；mode=4 旁路 186 个藏掉 175 个；组框 44→8、隐藏节点 29→208；「组里已无可见成员却还留在视图」= 0/8。
+- **可逆性复测（红线）**：盘上 4 份含控制器的工作流，各连按两轮 Alt+F 开→关——组 id 集合、数组顺序、每组标题与坐标逐项一致，暂存记录归零，隐藏节点归零。取消勾选／再按快捷键一切原样回来。
+
+## [0.13.3] —— 快捷键重排（清红点 Alt+D / 聚焦 Alt+F）＋组框跟着一起隐藏
+
+- **快捷键重排**：一键清红点从 **Alt+F 挪到 Alt+D**，**Alt+F 还给聚焦模式**。设置里两个键都能自己录（方框点一下按新组合，旁边有清除／恢复默认），四个快捷键（主键／跳转／清红点／聚焦）撞键时自动提示并让位。旧设置里存过 `alt+g` 的，加载时自动改回 `alt+f` 并在 Console 提示一句。
+- **组框跟随（新增）**：勾「视图中隐藏当前状态下没被使用的节点」后，**压在隐藏节点上的分组框也一起不显示**——判定＝组框范围里有活着的节点就留着，一个都不剩就把整块组框摘掉；取消勾选整块装回原位（bounds／标题不变）。硬摘模式下也一样生效。
+  - 为什么以前做不到：LiteGraph 的分组框是 `graph.groups` 里的 LGraphGroup 对象，**它不是节点、也没有 visible 属性**，逐节点的隐藏管不到它（硬盘上 10/15 那份旧版就是卡在这里，全文一行都没碰 groups）。本版改成把整组从 `graph.groups` 摘进工作流 extra（`wpsHiddenFocusGroups`）再原位装回，随文件保存不丢。
+  - 探针实测 11 条断言全绿：软隐藏组摘／装回、硬摘组摘／装回（bounds 与 title 逐项一致）、Alt+F 切聚焦、Alt+D 清红点、默认值与旧值迁移。
+
+## [0.13.2] —— 聚焦硬摘：勾上后没被使用的节点真正从图里摘走（切断下游数据流），取消勾选逐字节装回
+
+- **设置新增勾选「硬摘：把没用到的节点从图里摘走（切断数据流）」**（在「视图中隐藏当前状态下没被使用的节点」下面，默认关）。勾上后，当前状态下没用到的节点不再只是隐藏，而是**整个从图里摘走**——下游拿不到它们的数据，也不参与出图，画布节点少、交互快。取消勾选原样装回：连线、位置、属性逐字节还原（探针实测 serialize 逐字段一致、park 记录清空）。摘走的数据存在工作流 extra 里，随文件保存不丢。
+- **修：停放(PARK)路径在新前端下装回后连线全丢**。这版前端运行时 `graph.links` 存的是 LLink 对象（字段 origin_id/target_id），而停放代码按老版数组下标 `l[1]/l[3]` 读——结果摘的时候一条线都没存下、装回时没人接线，全图连线清空（连一直没下过图的节点的 link 字段也被摘除动作清掉）。现在三个入口统一抹平：读取处转成数组形状、写回处构造 LLink 实例（实测往新版 Map 塞普通数组会被静默吞掉）、下游判断处同样抹平。此 bug 是 PARK 既有路径的，不只影响聚焦硬摘。
+- **装回自证放宽一项**：`order` 是 LiteGraph computeExecutionOrder 算出的全图执行序号，装回必然打乱它（依赖关系不变、执行结果不变），逐字节自证时剔除后再比；其余字段仍逐字节严格比，比不过就保留 extra 里的记录不删（保守兜底原样保留）。
+
+## [0.13.1] —— 聚焦快捷键挪家：Alt+F → Alt+G（Alt+F 被外部「清红点」类命令抢走）
+
+- **聚焦快捷键默认值改为 Alt+G**：用户实测按 Alt+F 触发的是别的「清红点」类命令、不是本插件的聚焦开关（盘上扫过 custom_nodes 与官方前端 bundle 各 0 命中 ⇒ 占用在浏览器自己的键位表里，量不到，只能让开）。Alt+G 实测官方 bundle 1020 个 js 里 0 命中。
+- **旧设置自动迁移**：之前版本把 alt+f 写进了 localStorage 的，加载时自动改成 alt+g 并在 Console 提示一句；设置面板里随时可再改回任意键。
+- **Alt+F 登记进冲突表**：设置里录键位时会提示「risky：疑被外部命令抢走」。
+- **修：焦点在输入框时快捷键被整个放行**。现在带 Alt 的组合键（如 Alt+G）在输入框里照样拦截生效；裸键或不含 Alt 的组合仍在输入框放行，不打扰打字。
+
+## [0.13.0] —— Ultra：改名 Preset Switch Ultra ＋ 聚焦模式 / 一键清红点 / Alt+1..9 分页 / 风格记录加固
+
+插件更名为 **Preset Switch Ultra**（目录 comfyui-preset-switch-Ultra）。已有预设、设置、红点记录全部保留——内部数据键一概没动，升级后打开就是原来的数据。
+
+- **需求1 · 风格节点选择记录加固**：修「风格节点的选择有时记不上」。三个洞一起补：控件按 `widget#index` 兜底认键（改名/重名不再丢）、快照比对与套用兼容新键、记录时漏掉的动态项不再静默跳过。
+- **需求2 · 聚焦模式（新增，默认关）**：⚙ 设置勾「视图中隐藏当前状态下没被使用的节点」后，切预设时只留下当前预设用得到的节点，其余不显示；取消勾选全部还原。只动显示层（node.visible），记录数据、模式、连线一概不碰；控制器节点和「排除记录」的节点永远可见。
+  - 说明：本版是纯隐藏，**没有**切断被隐藏节点的下游数据（它们仍照常参与出图）；要「连数据一起断」属于下一版范围。
+  - **聚焦模式快捷键（新增，默认 Alt+F）**：按一下直接开/关聚焦模式，不用进设置；可在 ⚙ 设置「聚焦模式」区里点方框录新组合键、清除或恢复默认。与主快捷键、跳转快捷键撞键时自动让位并提示。
+- **需求3 · 一键清除所有红点**：缺节点提示弹框里加「清除所有红点」按钮，一次把所有记录上的缺失提示摘掉，走的是单条摘除同一套逻辑。
+- **需求4 · 分页面记录（Alt+1..9）**：预设列表分成多页（每页根节点数在设置 `pageRoots` 调，默认 8），**Alt+1..9** 直接跳页，页码行也有 ◀ ▶ 按钮；每个开关节点各自记住自己翻到哪页。
+
 ## [0.12.66] —— 合并发布 0.12.52~0.12.66：图像清空全家桶（🧹 按钮 / 全部清除 / 撤销 / 悬浮说明 / 不弹提示勾选）
 
 - **🧹 清空图片**：LoadImage 这类带图的节点，控件旁多一个 🧹，点一下把图从节点上清掉（值变 `(cleared)`、缓存和缩略图一起清）。标题栏也放 🧹 的开关在设置里。
