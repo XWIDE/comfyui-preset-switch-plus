@@ -22,7 +22,7 @@ const STORE_VERSION = 4;
  * 面板和设置界面会显示它，方便一眼确认浏览器里跑的是哪一版（前端是 no-store，
  * 刷新即最新；但确认一下总没错）。
  */
-const PLUGIN_VERSION = "0.20.8";
+const PLUGIN_VERSION = "0.20.9";
 const RELEASE_DATE = "2027-1-2"; // 发布时期：可见标题与关于框展示
 const MODE_BYPASS = 4;
 const MODE_ENABLE = Number.isFinite(globalThis?.LiteGraph?.ALWAYS)
@@ -6993,9 +6993,20 @@ function buildModalShell(titleText, { closeLabel = "关闭 / Close", onClose = n
   box.appendChild(foot);
   backdrop.appendChild(box);
 
-  // 点遮罩空白处也关掉（窗口本体上的点击不冒到遮罩）
+  /* 点遮罩空白处也关掉（窗口本体上的点击不冒到遮罩）。
+   *
+   * v0.20.9 修「拖右下角把手调整大小，一松手窗口自己关了」（用户实测）：
+   * 原生 resize 把手在 .wps-modal 的角上，拖它时 mousedown 落在窗口上、
+   * mouseup 落在窗口外，浏览器把 click 派发给两者的**共同祖先**＝backdrop，
+   * 于是只看 click.target 会误判成"点了遮罩"。
+   * 现在多记一次按下点：只有按下和松开都在遮罩空白处，才算点遮罩关闭。 */
+  let downOnBackdrop = false;
+  backdrop.addEventListener("pointerdown", (event) => {
+    downOnBackdrop = event?.target === backdrop;
+  });
   backdrop.onclick = (event) => {
-    if (event?.target !== backdrop) return;
+    if (event?.target !== backdrop || !downOnBackdrop) return;
+    downOnBackdrop = false;
     try {
       onClose?.();
     } catch (error) {

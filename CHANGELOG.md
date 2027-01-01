@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.20.9] —— 修：拖设置窗右下角把手时，窗口不再自己关闭
+
+报障（2027-01-02 凌晨）：拖设置窗**右下角把手**调整窗口大小时，松手窗口**自己就关闭了**。补充需求原话：「**这里要更新**（GitHub Releases 栏还停在 v0.20.8），**并用这个图做说明**」。
+
+![拖右下角把手窗口自关（红框＝把手位置）](https://raw.githubusercontent.com/XWIDE/comfyui-preset-switch-plus/main/docs/resize-close-fix-v0.20.9.png)
+
+**根因**：设置/帮助窗是 `resize:both` 元素，半透明遮罩（backdrop）是它的祖先；浏览器在**拖完把手松手的同时也派发一次 click**，冒泡到遮罩上那条「点空白处关闭」的 `onclick` ⇒ 改完尺寸＝"点了遮罩"＝窗口自关。
+
+- **改了哪里**（1 文件 1 处 · `web/preset_switch.js` @L6996–7015 · 13 insertions / 2 deletions）：
+  - 新增 `let downOnBackdrop = false;` 与 backdrop 上的 `pointerdown` 监听：只有**按下那一刻 `event.target === backdrop`**（起点真落在空白遮罩）才置真。
+  - 原 `onclick` 改为 `if (event?.target !== backdrop || !downOnBackdrop) return;`——拖把手派发的 click 其 target 是窗体不是遮罩，且之前没有「从遮罩按下」，双闸都拦得住；正常「点空白遮罩→关闭」行为不变。
+- **判定器**（`_ultra_tests/_resize_close_probe.py`，playwright 无头在真实 ComfyUI 8188 页面实测）：新代码组拖把手**不关**（newClosed=0）；对照旧行为组复现自关（oldClosed=1）。DOM GATE 唯一 FAIL 为页面既有噪声（Crystools/Easy-Use vendor 404 → `pageerror 'Event'` 共 17 条），指向本插件的失败请求 **0** 条。
+- **没动的**：「点遮罩空白关闭」本体、`wpsToast`、聚焦模式、分页/页归属、状态记录、快捷键——全没动。
+- **备份／回滚**：改动前状态＝同目录 `preset_switch.js.bak-20270102-0032-0208-pageown-good`（519,677 B / SHA1 `57476768D9651C7F06E133480749E719EDB1B26E` / 12,810 行）。回滚：`git revert HEAD` ＋ 浏览器 Ctrl+F5，或 `Copy-Item "…\web\preset_switch.js.bak-20270102-0032-0208-pageown-good" "…\web\preset_switch.js" -Force`。
+- **版本号三处同步 → `0.20.9`**：`pyproject.toml` L3 ／ `__init__.py` L10 ／ `web/preset_switch.js` @L25（`RELEASE_DATE` 仍为 2027-1-2）。面板标题与设置窗顶行都读这一个常量，Ctrl+R 后即显示 v0.20.9。
+
 ## [0.20.8] —— 每页独立＝**页归属制**（你说的「你可以在1里面建一个，你可以在2里面建两个，你可以在3里面第三页里面建4个……每个页面的数量是固定的」）
 
 原话（2027-01-01 深夜，两次强调）：「**你可以在1里面建一个，你可以在2里面建两个，你可以在3里面第三页里面建4个……每个页面的数量是固定的**」＋「**不破坏也做好的功能**」。

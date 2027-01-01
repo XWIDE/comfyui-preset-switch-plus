@@ -1,4 +1,4 @@
-# X-WIDE Preset Switch Plus（Ultra 线 · v0.20.8）
+# X-WIDE Preset Switch Plus（Ultra 线 · v0.20.9）
 
 **把整个工作流的状态存成几套预设，点一下整体切换** —— 节点的**开关状态（bypass / mode）**和**参数值（widget）**一起切换。
 
@@ -57,7 +57,7 @@
 
 ## 相比原版
 
-| 能力 | 原版 | 本版 v0.20.8 |
+| 能力 | 原版 | 本版 v0.20.9 |
 |---|:---:|:---:|
 | 记录/还原节点 bypass、mode | ✅ | ✅ |
 | 记录/还原 widget 参数值 | ❌ | ✅ |
